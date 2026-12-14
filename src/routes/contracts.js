@@ -112,12 +112,15 @@ router.put('/contracts/:id', requireAdvertising, async (req, res) => {
 // Доступ к подаче заявки: любой сотрудник с доступом к разделу «Реклама»
 // (Advertising Dept. и выше).
 // ═══════════════════════════════════════════════════════════════════════
+const MIN_AD_CHARS = 100;
+
 router.post('/contracts/bulk', requireAdvertising, async (req, res) => {
   try {
     let { color, times, dates, text, accepted_id, discount } = req.body;
     color = color === 'red' ? 'red' : 'green';
     text = (text || '').toString().trim();
     if (!text) return res.status(400).json({ error: 'Укажите текст объявления' });
+    if (text.length < MIN_AD_CHARS) return res.status(400).json({ error: `Минимум ${MIN_AD_CHARS} символов в объявлении` });
     if (!accepted_id) return res.status(400).json({ error: 'Выберите сотрудника, принявшего контракт' });
 
     const emp = await query('SELECT id FROM employees WHERE id=$1', [accepted_id]);
@@ -185,7 +188,10 @@ router.put('/contracts/pending/:id', requireContractApproval, async (req, res) =
 
     let { color, times, dates, text, accepted_id, discount } = req.body;
     color = color === 'red' ? 'red' : (color === 'green' ? 'green' : cur.rows[0].color);
-    if (text !== undefined) text = (text || '').toString().trim();
+    if (text !== undefined) {
+      text = (text || '').toString().trim();
+      if (text.length < MIN_AD_CHARS) return res.status(400).json({ error: `Минимум ${MIN_AD_CHARS} символов в объявлении` });
+    }
     if (times !== undefined) {
       const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
       if (!Array.isArray(times) || !times.length || times.some(t => !timeRe.test(t))) return res.status(400).json({ error: 'Некорректное время' });

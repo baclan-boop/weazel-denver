@@ -470,6 +470,7 @@ body.is-admin .ite-wrap:hover{outline:1px dashed rgba(232,25,44,.35);border-radi
 .calc-res-val{font-family:var(--font-d);font-size:19px;letter-spacing:1px;color:var(--ink)}
 .calc-res-box.hi .calc-res-val{color:var(--gold)}
 .calc-chars{font-size:11px;color:var(--gray);margin-top:6px;text-align:right}
+.calc-chars.too-short,.calc-chars.too-short b{color:var(--red)}
 .calc-panel textarea.fta{min-height:70px}
 
 /* CONTRACTS TABLE */
@@ -1124,7 +1125,7 @@ table.ct-table{width:100%;border-collapse:collapse;min-width:920px}
             <div class="calc-panel-body">
               <div class="fg"><label class="fl">Текст объявления</label>
                 <textarea class="fta" id="calc-green-text" placeholder="Открыт набор в гос. семью..." oninput="calcRun('green')"></textarea>
-                <div class="calc-chars">Символов: <b id="calc-green-chars">0</b></div>
+                <div class="calc-chars" id="calc-green-chars-wrap">Символов: <b id="calc-green-chars">0</b> <span class="calc-min">(мин. 100)</span></div>
               </div>
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                 <div class="fg"><label class="fl">Объявл. в день (2–10)</label><input type="number" class="fi" id="calc-green-perday" value="2" min="2" max="10" oninput="calcRun('green')"></div>
@@ -1145,7 +1146,7 @@ table.ct-table{width:100%;border-collapse:collapse;min-width:920px}
             <div class="calc-panel-body">
               <div class="fg"><label class="fl">Текст объявления</label>
                 <textarea class="fta" id="calc-red-text" placeholder="Проходит набор в стрелковую семью..." oninput="calcRun('red')"></textarea>
-                <div class="calc-chars">Символов: <b id="calc-red-chars">0</b></div>
+                <div class="calc-chars" id="calc-red-chars-wrap">Символов: <b id="calc-red-chars">0</b> <span class="calc-min">(мин. 100)</span></div>
               </div>
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                 <div class="fg"><label class="fl">Объявл. в день (2–10)</label><input type="number" class="fi" id="calc-red-perday" value="2" min="2" max="10" oninput="calcRun('red')"></div>
@@ -1257,7 +1258,7 @@ table.ct-table{width:100%;border-collapse:collapse;min-width:920px}
                 <div class="fg">
                   <label class="fl">Текст объявления</label>
                   <textarea class="fta" id="ctadd-text" placeholder="Открыт набор в гос. семью..." oninput="ctAddRun()"></textarea>
-                  <div class="calc-chars">Символов: <b id="ctadd-chars">0</b></div>
+                  <div class="calc-chars" id="ctadd-chars-wrap">Символов: <b id="ctadd-chars">0</b> <span class="calc-min">(мин. 100)</span></div>
                 </div>
 
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
@@ -2198,6 +2199,8 @@ function fallbackCopyText(text){
 // Зелёные: символ × 300 ; Красные (СМС): символ × 150
 // На казну = 80%, на руки сотруднику = 20%, выплата за 1 объявление = (сумма*0.2)/(объявл_в_день*дни)
 // ══════════════════════════════════════════════
+const MIN_AD_CHARS=100;
+function markCharsMin(id,chars){ const w=document.getElementById(id+'-wrap'); if(w)w.classList.toggle('too-short',chars<MIN_AD_CHARS); }
 function fmtMoney(n){ if(!isFinite(n))n=0; return Math.round(n).toLocaleString('ru-RU')+'$'; }
 
 function calcRun(color){
@@ -2215,6 +2218,7 @@ function calcRun(color){
   const perAd=(perDay*days)>0 ? (orderSum*0.2)/(perDay*days) : 0;
 
   document.getElementById(`calc-${color}-chars`).textContent=chars;
+  markCharsMin(`calc-${color}-chars`,chars);
   document.getElementById(`calc-${color}-sum`).textContent=fmtMoney(orderSum);
   document.getElementById(`calc-${color}-treasury`).textContent=fmtMoney(treasury);
   document.getElementById(`calc-${color}-toemp`).textContent=fmtMoney(toEmployee);
@@ -2997,6 +3001,7 @@ function ctAddRun(){
   const perAd=totalAds>0?toEmployee/totalAds:0;
 
   document.getElementById('ctadd-chars').textContent=chars;
+  markCharsMin('ctadd-chars',chars);
   document.getElementById('ctadd-total').textContent=totalAds;
   document.getElementById('ctadd-sum').textContent=fmtMoney(orderSum);
   document.getElementById('ctadd-treasury').textContent=fmtMoney(treasury);
@@ -3079,6 +3084,7 @@ async function submitCTAdd(){
   const dates=ctAddComputeDates(days);
 
   if(!text){toast('Укажите текст объявления','e');return;}
+  if(text.length<MIN_AD_CHARS){toast(`Минимум ${MIN_AD_CHARS} символов в объявлении (сейчас ${text.length})`,'e');return;}
   if(!employeeId){toast('Выберите сотрудника, принявшего контракт','e');return;}
   if(!times.length){toast('Укажите хотя бы одно время','e');return;}
   if(!dates.length){toast('Укажите срок контракта','e');return;}
