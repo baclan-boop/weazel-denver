@@ -2,6 +2,11 @@ FROM node:20-alpine
 
 WORKDIR /app
 
+# Python для Discord-бота
+RUN apk add --no-cache python3 py3-pip
+COPY bot/ ./bot/
+RUN python3 -m pip install --no-cache-dir --target pydeps -r bot/requirements.txt
+
 # Устанавливаем зависимости по lock-файлу (npm ci) — версии транзитивных
 # пакетов фиксированы, сборки воспроизводимы между деплоями.
 COPY package.json package-lock.json ./

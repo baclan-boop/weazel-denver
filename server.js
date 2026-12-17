@@ -16,6 +16,7 @@
 const config = require('./src/config');
 const { initDB } = require('./src/db');
 const app = require('./src/app');
+const { startBot } = require('./src/botRunner');
 const { isQuietHours, QUIET_FROM_HOUR, QUIET_TO_HOUR } = require('./src/utils/quietHours');
 
 // ПОСЛЕДНЯЯ ЛИНИЯ ЗАЩИТЫ (не основной фикс — основные см. в src/db.js
@@ -37,6 +38,7 @@ initDB()
   .then(() => {
     app.listen(config.PORT, '0.0.0.0', () => console.log(`Weazel News: http://localhost:${config.PORT}`));
     startSelfPing();
+    startBot();
   })
   .catch(e => { console.error('Ошибка запуска:', e.message); process.exit(1); });
 
