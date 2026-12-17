@@ -7,6 +7,8 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import tasks
 
+import treasury
+
 TOKEN = os.environ["DISCORD_TOKEN"]
 CONTROL_GUILD_ID = int(os.environ["CONTROL_GUILD_ID"])
 CONTROL_CHANNEL_ID = int(os.environ["CONTROL_CHANNEL_ID"])
@@ -485,4 +487,5 @@ async def user_cmd(i: discord.Interaction, айди: str, сервер: str = No
                           allowed_mentions=NO_PING)
 
 
+treasury.setup(bot, command, ac_guild, valid_guild, ac_channel, ac_role)
 bot.run(TOKEN)
