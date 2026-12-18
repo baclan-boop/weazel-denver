@@ -625,5 +625,35 @@ async def del_msg_cmd(i: discord.Interaction, номер: str):
     await i.followup.send(f"Сообщение №{номер} удалено.")
 
 
+class ManyConfirm(discord.ui.View):
+    def __init__(self, user_id, texts):
+        super().__init__(timeout=120)
+        self.user_id, self.texts = user_id, texts
+
+    async def interaction_check(self, i):
+        return i.user.id == self.user_id
+
+    @discord.ui.button(label="Отправить", style=discord.ButtonStyle.danger)
+    async def go(self, i, button):
+        self.stop()  # защита от двойного нажатия
+        await i.response.edit_message(content="Отправляю…", view=None)
+        report = [await bot.send_text(g, t) for g, t in self.texts]
+        await i.followup.send("\n".join(report))
+
+
+@command("отправить_сообщения", "Сразу разослать сообщения из расписания, не дожидаясь времени")
+@app_commands.describe(номер="Пусто — все сообщения")
+@app_commands.autocomplete(номер=ac_msg)
+async def send_msgs_cmd(i: discord.Interaction, номер: str = None):
+    items = [m for m in bot.cfg["scheduled"] if not номер or str(m["id"]) == номер]
+    pairs = [(g, m["text"]) for m in items for g in (m["guilds"] or bot.active())]
+    if not pairs:
+        return await i.response.send_message("Нет сообщений для отправки.", ephemeral=True)
+    names = [f"№{m['id']}" for m in items]
+    await i.response.send_message(
+        f"Отправить сейчас сообщения {', '.join(names)}: всего отправок **{len(pairs)}** "
+        f"на серверы ({len({g for g, _ in pairs})})?", view=ManyConfirm(i.user.id, pairs))
+
+
 treasury.setup(bot, command, ac_guild, valid_guild, ac_channel, ac_role)
 bot.run(TOKEN)
