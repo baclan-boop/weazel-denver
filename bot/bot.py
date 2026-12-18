@@ -27,6 +27,9 @@ DEFAULTS = {
         "no": "Не требуется",
     },
     "guilds": {},  # id -> {channel, role, enabled, texts, last_auto, thread, user}
+    "weekday": 5,  # день голосования: 0 — понедельник … 6 — воскресенье
+    "scheduled": [],  # свои сообщения по расписанию
+    "next_id": 1,
     "user": 0,     # кого отмечать в результатах по умолчанию
     "polls": {},   # id сообщения -> {guild, channel, due}; ждут результата
 }
@@ -64,6 +67,7 @@ class Bot(discord.Client):
         await self.tree.sync(guild=CONTROL)
         self.scheduler.start()
         self.results.start()
+        self.broadcasts.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -182,6 +186,43 @@ class Bot(discord.Client):
     async def before_results(self):
         await self.wait_until_ready()
 
+    async def send_text(self, gid, text) -> str:
+        guild = self.get_guild(int(gid))
+        e = self.cfg["guilds"].get(str(gid), {})
+        channel = guild and guild.get_channel(e.get("channel", 0))
+        if not channel:
+            return f"❌ `{gid}`: сервер или канал не настроен"
+        mention = f"<@&{e['role']}>" if e.get("role") else ""
+        try:
+            await channel.send(text.replace("{роль}", mention).strip()[:2000],
+                               allowed_mentions=discord.AllowedMentions(roles=True, everyone=False))
+        except discord.HTTPException as ex:
+            return f"❌ {guild.name}: {ex.text}"
+        return f"✅ {guild.name} → #{channel.name}"
+
+    @tasks.loop(seconds=30)
+    async def broadcasts(self):
+        try:
+            now = datetime.now(ZoneInfo(self.cfg["tz"]))
+            today = now.date().isoformat()
+            for item in list(self.cfg["scheduled"]):
+                h, m = map(int, item["time"].split(":"))
+                start = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                if (item["day"] != now.weekday() or item["last"] == today
+                        or not start <= now < start + timedelta(hours=3)):
+                    continue
+                item["last"] = today
+                await self.save()
+                report = [await self.send_text(g, item["text"]) for g in (item["guilds"] or self.active())]
+                control = await self.fetch_channel(CONTROL_CHANNEL_ID)
+                await control.send(f"Сообщение №{item['id']}:\n" + "\n".join(report))
+        except Exception as ex:
+            print("broadcast error:", repr(ex))
+
+    @broadcasts.before_loop
+    async def before_broadcasts(self):
+        await self.wait_until_ready()
+
     def active(self):
         return [g for g, e in self.cfg["guilds"].items() if e["enabled"] and e["channel"]]
 
@@ -192,7 +233,7 @@ class Bot(discord.Client):
             h, m = map(int, self.cfg["time"].split(":"))
             start = now.replace(hour=h, minute=m, second=0, microsecond=0)
             # окно 3 часа: если хостинг перезапускался, бот догонит отправку
-            if now.weekday() != 5 or not start <= now < start + timedelta(hours=3):
+            if now.weekday() != self.cfg["weekday"] or not start <= now < start + timedelta(hours=3):
                 return
             today = now.date().isoformat()
             due = [g for g in self.active() if self.entry(g)["last_auto"] != today]
@@ -214,6 +255,10 @@ class Bot(discord.Client):
 
 
 bot = Bot()
+
+
+DAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+DAY_CHOICES = [app_commands.Choice(name=d, value=n) for n, d in enumerate(DAYS)]
 
 
 def command(name, description):
@@ -337,9 +382,11 @@ async def reset_cmd(i: discord.Interaction, сервер: str):
 
 
 @command("расписание", "Время субботней отправки и длительность опроса")
-@app_commands.describe(время="ЧЧ:ММ", часовой_пояс="Например Europe/Moscow", часы_опроса="1–768")
-async def schedule_cmd(i: discord.Interaction, время: str = None, часовой_пояс: str = None,
-                       часы_опроса: app_commands.Range[int, 1, 768] = None):
+@app_commands.describe(день="День недели голосования", время="ЧЧ:ММ", часовой_пояс="Например Europe/Moscow",
+                       часы_опроса="1–768")
+@app_commands.choices(день=DAY_CHOICES)
+async def schedule_cmd(i: discord.Interaction, день: app_commands.Choice[int] = None, время: str = None,
+                       часовой_пояс: str = None, часы_опроса: app_commands.Range[int, 1, 768] = None):
     try:
         if время:
             время = datetime.strptime(время, "%H:%M").strftime("%H:%M")
@@ -348,16 +395,19 @@ async def schedule_cmd(i: discord.Interaction, время: str = None, часо�
     except Exception:
         return await i.response.send_message("Неверное время или часовой пояс.", ephemeral=True)
     await i.response.defer()
+    if день:
+        bot.cfg["weekday"] = день.value
     for key, value in (("time", время), ("tz", часовой_пояс), ("hours", часы_опроса)):
         if value:
             bot.cfg[key] = value
     await bot.save()
-    await i.followup.send(f"Суббота {bot.cfg['time']} ({bot.cfg['tz']}), опрос {bot.cfg['hours']} ч.")
+    await i.followup.send(f"{DAYS[bot.cfg['weekday']].capitalize()} {bot.cfg['time']} ({bot.cfg['tz']}), "
+                          f"опрос {bot.cfg['hours']} ч.")
 
 
 @command("статус", "Все текущие настройки")
 async def status_cmd(i: discord.Interaction):
-    lines = [f"**Суббота {bot.cfg['time']} ({bot.cfg['tz']}), опрос {bot.cfg['hours']} ч.**"]
+    lines = [f"**{DAYS[bot.cfg['weekday']].capitalize()} {bot.cfg['time']} ({bot.cfg['tz']}), опрос {bot.cfg['hours']} ч.**"]
     for g in bot.guilds:
         if g.id == CONTROL_GUILD_ID:
             continue
@@ -485,6 +535,94 @@ async def user_cmd(i: discord.Interaction, айди: str, сервер: str = No
     await bot.save()
     await i.followup.send(f"Сохранено: <@{айди}>" if айди != "0" else "Отметка убрана",
                           allowed_mentions=NO_PING)
+
+
+def parse_time(value):
+    try:
+        return datetime.strptime(value, "%H:%M").strftime("%H:%M")
+    except ValueError:
+        return None
+
+
+class MsgModal(discord.ui.Modal, title="Текст сообщения"):
+    def __init__(self, item, new):
+        super().__init__()
+        self.item, self.new = item, new
+        self.text = discord.ui.TextInput(label="Текст ({роль} = пинг роли)", default=item["text"],
+                                         style=discord.TextStyle.paragraph, max_length=1900)
+        self.add_item(self.text)
+
+    async def on_submit(self, i):
+        await i.response.defer()
+        self.item["text"] = self.text.value
+        if self.new:
+            self.item["id"] = bot.cfg["next_id"]
+            bot.cfg["next_id"] += 1
+            bot.cfg["scheduled"].append(self.item)
+        await bot.save()
+        it = self.item
+        await i.followup.send(f"Сообщение №{it['id']}: {DAYS[it['day']]} {it['time']} ({bot.cfg['tz']}), "
+                              f"{'выбранный сервер' if it['guilds'] else 'все серверы'}")
+
+
+async def ac_msg(i, current: str):
+    if not allowed(i):
+        return []
+    return pick([(f"№{m['id']} {DAYS[m['day']]} {m['time']}: {m['text'][:40]}", m["id"])
+                 for m in bot.cfg["scheduled"]], current)
+
+
+@command("сообщение", "Новое сообщение по дню недели и времени")
+@app_commands.describe(день="День недели", время="ЧЧ:ММ (часовой пояс из /расписание, по умолчанию МСК)",
+                       сервер="Пусто — во все включённые")
+@app_commands.choices(день=DAY_CHOICES)
+@app_commands.autocomplete(сервер=ac_guild)
+async def msg_cmd(i: discord.Interaction, день: app_commands.Choice[int], время: str, сервер: str = None):
+    t = parse_time(время)
+    if not t:
+        return await i.response.send_message("Время нужно в формате ЧЧ:ММ, например 18:30.", ephemeral=True)
+    if сервер and not await valid_guild(i, сервер):
+        return
+    item = {"id": 0, "text": "", "day": день.value, "time": t, "guilds": [сервер] if сервер else [], "last": ""}
+    await i.response.send_modal(MsgModal(item, True))
+
+
+@command("сообщения", "Список сообщений по расписанию")
+async def msgs_cmd(i: discord.Interaction):
+    rows = [f"**№{m['id']}** {DAYS[m['day']]} {m['time']} → "
+            f"{'все' if not m['guilds'] else bot.get_guild(int(m['guilds'][0])) or 'сервер'}: {m['text'][:60]}"
+            for m in bot.cfg["scheduled"]]
+    await i.response.send_message(("\n".join(rows) or "Сообщений нет.")[:2000], allowed_mentions=NO_PING)
+
+
+@command("изменить_сообщение", "Изменить текст, день или время сообщения")
+@app_commands.choices(день=DAY_CHOICES)
+@app_commands.autocomplete(номер=ac_msg)
+async def edit_msg_cmd(i: discord.Interaction, номер: str, день: app_commands.Choice[int] = None,
+                       время: str = None):
+    item = next((m for m in bot.cfg["scheduled"] if str(m["id"]) == номер), None)
+    if not item:
+        return await i.response.send_message("Выберите сообщение из списка.", ephemeral=True)
+    if время and not parse_time(время):
+        return await i.response.send_message("Время нужно в формате ЧЧ:ММ.", ephemeral=True)
+    if день:
+        item["day"] = день.value
+    if время:
+        item["time"] = parse_time(время)
+    item["last"] = ""
+    await i.response.send_modal(MsgModal(item, False))
+
+
+@command("удалить_сообщение", "Убрать сообщение из расписания")
+@app_commands.autocomplete(номер=ac_msg)
+async def del_msg_cmd(i: discord.Interaction, номер: str):
+    item = next((m for m in bot.cfg["scheduled"] if str(m["id"]) == номер), None)
+    if not item:
+        return await i.response.send_message("Выберите сообщение из списка.", ephemeral=True)
+    await i.response.defer()
+    bot.cfg["scheduled"].remove(item)
+    await bot.save()
+    await i.followup.send(f"Сообщение №{номер} удалено.")
 
 
 treasury.setup(bot, command, ac_guild, valid_guild, ac_channel, ac_role)
