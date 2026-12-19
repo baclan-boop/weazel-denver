@@ -9,6 +9,7 @@ from discord.ext import tasks
 
 import panel
 import roster
+import sheetsync
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 CONTROL_GUILD_ID = int(os.environ["CONTROL_GUILD_ID"])
@@ -34,6 +35,7 @@ DEFAULTS = {
     "user": 0,     # кого отмечать в результатах по умолчанию
     "polls": {},   # id сообщения -> {guild, channel, due}; ждут результата
     "panel": 0,    # id сообщения с панелью управления в канале управления
+    "sync": sheetsync.default(),  # роли кураторов из таблицы: теги, правила по серверам, учёт выданного
     "roster": roster.default(),  # сообщение «Состав»: оформление, разделы и привязанные роли
 }
 
@@ -82,6 +84,7 @@ class Bot(discord.Client):
         self.results.start()
         self.broadcasts.start()
         self.roster_loop.start()
+        self.sync_loop.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -245,6 +248,19 @@ class Bot(discord.Client):
                 print("roster:", text)
         except Exception as ex:
             print("roster error:", repr(ex))
+
+    @tasks.loop(minutes=10)
+    async def sync_loop(self):
+        if not self.cfg["sync"]["auto"]:
+            return
+        try:
+            await sheetsync.tick()
+        except Exception as ex:
+            print("sync error:", repr(ex))
+
+    @sync_loop.before_loop
+    async def before_sync(self):
+        await self.wait_until_ready()
 
     @roster_loop.before_loop
     async def before_roster(self):

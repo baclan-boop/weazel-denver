@@ -1,0 +1,285 @@
+"""Роли кураторов из Google-таблицы.
+
+Лист выдачи ролей (Ник · Discord · Фракция · Должность) читается как CSV. По тегам из
+колонок «Фракция» и «Должность» бот выдаёт и снимает роли на всех серверах: для каждого
+тега на каждом сервере задана своя роль (настраивается в панели). Бот снимает только
+те роли, которые есть в правилах, и трогает только людей из таблицы и тех, кому выдавал роли сам.
+"""
+import asyncio
+import csv
+import io
+import os
+import re
+
+import aiohttp
+import discord
+
+bot = None
+CONTROL_GUILD_ID = CONTROL_CHANNEL_ID = 0
+lock = asyncio.Lock()
+last = {"sig": ""}
+
+SEED_FACTIONS = ["Ballas", "Vagos", "Families", "Bloods", "MG-13", "Family", "Capture", "Other"]
+SEED_POSITIONS = ["Chief", "Secretary"]
+
+
+def default():
+    tags = {"f:" + n.lower(): "Фракция · " + n for n in SEED_FACTIONS}
+    tags.update({"p:" + n.lower(): "Должность · " + n for n in SEED_POSITIONS})
+    # rules: тег -> {id сервера: [id ролей]}; ids: discord-ник -> id пользователя;
+    # granted: id пользователя -> {id сервера: [id ролей, выданных ботом]}
+    return {"auto": False, "tags": tags, "rules": {}, "ids": {}, "granted": {}, "runs": 0}
+
+
+def setup(client, guild_id, channel_id):
+    global bot, CONTROL_GUILD_ID, CONTROL_CHANNEL_ID
+    bot, CONTROL_GUILD_ID, CONTROL_CHANNEL_ID = client, guild_id, channel_id
+
+
+def url():
+    return os.getenv("SHEET_CSV_URL", "").strip()
+
+
+# ---------- чтение таблицы ----------
+def split_tags(text):
+    return [t.strip() for t in re.split(r"[,;\n]", text or "") if t.strip()]
+
+
+def parse(text):
+    table = list(csv.reader(io.StringIO(text)))
+    if not table:
+        return []
+    head = [h.strip().lower() for h in table[0]]
+
+    def col(names, fallback):
+        return next((n for n, h in enumerate(head) if h in names), fallback)
+
+    nick_i, disc_i = col({"ник", "nick"}, 0), col({"discord", "дискорд"}, 1)
+    fac_i, pos_i = col({"фракция"}, 3), col({"должность"}, 4)
+
+    def cell(row, n):
+        return row[n].strip() if n < len(row) else ""
+
+    rows = []
+    for number, row in enumerate(table[1:], 2):
+        discord_name = cell(row, disc_i).lstrip("@").strip().lower()
+        if not discord_name:
+            continue
+        rows.append({"row": number, "nick": cell(row, nick_i) or discord_name, "discord": discord_name,
+                     "factions": split_tags(cell(row, fac_i)), "positions": split_tags(cell(row, pos_i))})
+    return rows
+
+
+async def fetch_rows():
+    link = url()
+    if not link:
+        raise RuntimeError("Не задана переменная SHEET_CSV_URL (ссылка на лист выдачи ролей).")
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(link) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Таблица ответила кодом {resp.status}: проверьте ссылку и публикацию.")
+                text = await resp.text()
+    except (aiohttp.ClientError, asyncio.TimeoutError) as ex:
+        raise RuntimeError(f"Не удалось скачать таблицу: {ex}") from ex
+    if text.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+        raise RuntimeError("Вместо таблицы пришла веб-страница: лист не опубликован или ссылка неверная.")
+    return parse(text)
+
+
+def collect(rows):
+    """Что должно быть у каждого. Заодно запоминает новые теги из таблицы.
+    Возвращает ({discord: {id сервера: {id ролей}}}, {discord: ник})."""
+    s = bot.cfg["sync"]
+    want, nicks = {}, {}
+    for r in rows:
+        per = want.setdefault(r["discord"], {})
+        nicks.setdefault(r["discord"], r["nick"])
+        tags = ([("f:" + t.lower(), "Фракция · " + t) for t in r["factions"]]
+                + [("p:" + t.lower(), "Должность · " + t) for t in r["positions"]])
+        for key, label in tags:
+            s["tags"].setdefault(key, label)
+            for gid, ids in s["rules"].get(key, {}).items():
+                per.setdefault(int(gid), set()).update(ids)
+    return want, nicks
+
+
+# ---------- поиск человека по нику ----------
+async def resolve(name):
+    ids = bot.cfg["sync"]["ids"]
+    if name in ids:
+        return ids[name]
+    if name.isdigit():
+        ids[name] = int(name)
+        return ids[name]
+    for guild in sorted(bot.guilds, key=lambda g: g.id != CONTROL_GUILD_ID):
+        try:
+            found = await guild.query_members(query=name, limit=10)
+        except (discord.HTTPException, asyncio.TimeoutError, ValueError):
+            continue
+        exact = [m for m in found if m.name.lower() == name]
+        if not exact and len(found) == 1 and name in {(found[0].global_name or "").lower(),
+                                                      found[0].display_name.lower()}:
+            exact = found
+        if exact:
+            ids[name] = exact[0].id
+            return exact[0].id
+    return None
+
+
+# ---------- план и выполнение ----------
+def record(uid, gid, roles):
+    granted = bot.cfg["sync"]["granted"]
+    if roles:
+        granted.setdefault(str(uid), {})[str(gid)] = sorted(roles)
+    else:
+        granted.get(str(uid), {}).pop(str(gid), None)
+        if not granted.get(str(uid)):
+            granted.pop(str(uid), None)
+
+
+async def compute(full=False):
+    """Строит план. full=True: сверяется с реальными ролями на серверах, а не только с записью бота."""
+    s = bot.cfg["sync"]
+    want, nicks = collect(await fetch_rows())
+    ids_before = len(s["ids"])
+    problems, names, target = [], {}, {}
+    for name in want:
+        uid = await resolve(name)
+        if uid is None:
+            problems.append(f"❓ @{name} ({nicks[name]}): не найден ни на одном сервере")
+            continue
+        names[uid] = f"**{nicks[name]}** (@{name})"
+        for gid, roles in want[name].items():
+            target.setdefault(uid, {}).setdefault(gid, set()).update(roles)
+        target.setdefault(uid, {})
+    guilds = {g.id: g for g in bot.guilds}
+    managed = {}
+    for per in s["rules"].values():
+        for gid, roles in per.items():
+            managed.setdefault(int(gid), set()).update(roles)
+    actions = []
+    for uid in sorted(set(target) | {int(u) for u in s["granted"]}):
+        gids = set(target.get(uid, {})) | {int(g) for g in s["granted"].get(str(uid), {})}
+        if full:
+            gids |= set(managed) if uid in target else set()
+        for gid in sorted(gids):
+            guild = guilds.get(gid)
+            if not guild:
+                continue
+            want_roles = target.get(uid, {}).get(gid, set())
+            have_record = set(s["granted"].get(str(uid), {}).get(str(gid), []))
+            add, rem, gone = want_roles - have_record, have_record - want_roles, False
+            if full and (want_roles or have_record or managed.get(gid)):
+                try:
+                    member = await guild.fetch_member(uid)
+                    actual = {r.id for r in member.roles}
+                    add = want_roles - actual
+                    rem = ((have_record | managed.get(gid, set())) & actual) - want_roles
+                except discord.NotFound:
+                    member, gone = None, True
+                except discord.HTTPException as ex:
+                    problems.append(f"❌ {names.get(uid, uid)} — {guild.name}: {ex.text}")
+                    continue
+            if gone:
+                if want_roles:
+                    problems.append(f"⚠️ {names.get(uid, f'<@{uid}>')}: нет на сервере {guild.name}")
+                if have_record:
+                    actions.append({"uid": uid, "gid": gid, "add": set(), "rem": set(), "gone": True})
+            elif add or rem:
+                actions.append({"uid": uid, "gid": gid, "add": add, "rem": rem, "gone": False})
+    if len(s["ids"]) != ids_before:
+        await bot.save()
+    for uid in {a["uid"] for a in actions}:
+        names.setdefault(uid, f"<@{uid}>")
+    return {"actions": actions, "problems": problems, "names": names}
+
+
+def describe(plan):
+    lines = []
+    for a in plan["actions"]:
+        guild = bot.get_guild(a["gid"])
+        who = plan["names"].get(a["uid"], f"<@{a['uid']}>")
+
+        def role_name(x):
+            role = guild.get_role(x)
+            return role.name if role else f"роль {x}"
+
+        parts = ([f"+{role_name(x)}" for x in sorted(a["add"])] + [f"−{role_name(x)}" for x in sorted(a["rem"])])
+        if a["gone"]:
+            parts = ["нет на сервере, запись сбросится"]
+        lines.append(f"• {who} — {guild.name}: {', '.join(parts)}")
+    return lines + plan["problems"]
+
+
+async def execute(plan):
+    """Применяет план. Возвращает строки отчёта."""
+    async with lock:
+        report = []
+        for a in plan["actions"]:
+            uid, gid = a["uid"], a["gid"]
+            guild = bot.get_guild(gid)
+            who = plan["names"].get(uid, f"<@{uid}>")
+            if a["gone"]:
+                record(uid, gid, [])
+                continue
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.NotFound:
+                report.append(f"⚠️ {who}: нет на сервере {guild.name}")
+                record(uid, gid, [])
+                continue
+            except discord.HTTPException as ex:
+                report.append(f"❌ {who} — {guild.name}: {ex.text}")
+                continue
+            add = [r for r in (guild.get_role(x) for x in a["add"]) if r and not r.managed]
+            rem = [r for r in (guild.get_role(x) for x in a["rem"]) if r and not r.managed]
+            try:
+                if add:
+                    await member.add_roles(*add, reason="Таблица кураторов")
+                if rem:
+                    await member.remove_roles(*rem, reason="Таблица кураторов")
+            except discord.Forbidden:
+                report.append(f"❌ {who} — {guild.name}: нет прав (нужно право «Управлять ролями», "
+                              f"роль бота должна стоять выше выдаваемых ролей)")
+                continue
+            except discord.HTTPException as ex:
+                report.append(f"❌ {who} — {guild.name}: {ex.text}")
+                continue
+            have = set(bot.cfg["sync"]["granted"].get(str(uid), {}).get(str(gid), []))
+            record(uid, gid, (have | {r.id for r in add}) - set(a["rem"]))
+            parts = [f"+{r.name}" for r in add] + [f"−{r.name}" for r in rem]
+            report.append(f"✅ {who} — {guild.name}: {', '.join(parts) or 'без изменений'}")
+            await asyncio.sleep(0.4)
+        await bot.save()
+        return report
+
+
+async def post(lines):
+    """Отчёт в канал управления, кусками до 1900 символов."""
+    channel = await bot.fetch_channel(CONTROL_CHANNEL_ID)
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 1900:
+            await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def tick():
+    """Автосинхронизация: каждый раз по записи бота, раз в час — полная сверка с серверами."""
+    s = bot.cfg["sync"]
+    full = s["runs"] % 6 == 0
+    s["runs"] += 1
+    try:
+        plan = await compute(full)
+    except RuntimeError as ex:
+        lines = [f"❌ Роли из таблицы: {ex}"]
+    else:
+        lines = (await execute(plan) if plan["actions"] else []) + plan["problems"]
+    sig = "\n".join(lines)
+    if lines and sig != last["sig"]:
+        await post(["**Роли из таблицы**"] + lines)
+    last["sig"] = sig

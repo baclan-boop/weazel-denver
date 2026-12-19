@@ -11,6 +11,7 @@ import discord
 from discord import ui
 
 import roster
+import sheetsync
 import treasury
 
 bot = None
@@ -25,7 +26,8 @@ PANEL_TEXT = (
     "**Настройки:** сервер (канал, роль, вкл/выкл, текст, ветка, получатель, казна) · текст · расписание · получатель\n"
     "**Сообщения по расписанию:** новое · список · изменить · удалить · отправить\n"
     "**Казна:** настройки · панель · текст\n"
-    "**Состав:** оформление · разделы · роли · канал"
+    "**Состав:** оформление · разделы · роли · канал\n"
+    "**Роли кураторов:** теги из таблицы · роли по серверам · предпросмотр · автосинхронизация"
 )
 
 
@@ -34,6 +36,7 @@ def setup(client, guild_id, channel_id, access):
     bot, CONTROL_GUILD_ID, CONTROL_CHANNEL_ID, allowed = client, guild_id, channel_id, access
     treasury.setup(client)
     roster.setup(client, guild_id)
+    sheetsync.setup(client, guild_id, channel_id)
 
 
 # ---------- общие мелочи ----------
@@ -1199,6 +1202,159 @@ class DeleteSection(BaseView):
         await i.response.edit_message(content=section_text(self.s), view=SectionMenu(self.s))
 
 
+# ---------- роли кураторов из таблицы ----------
+def sync_text():
+    s = bot.cfg["sync"]
+    with_roles = sum(1 for per in s["rules"].values() if any(per.values()))
+    return ("**Роли кураторов из таблицы**\n"
+            f"Таблица: {'✅ ссылка задана' if sheetsync.url() else '❌ не задана переменная SHEET_CSV_URL'}\n"
+            f"Автосинхронизация: {'🟢 включена, каждые 10 минут' if s['auto'] else '🔴 выключена'}\n"
+            f"Тегов с ролями: {with_roles} из {len(s['tags'])}\n"
+            f"Людей с ролями, выданными ботом: {len(s['granted'])}\n\n"
+            "Порядок: роли по тегам → «Предпросмотр и применение» → включить автосинхронизацию.")
+
+
+def tag_text(key):
+    s = bot.cfg["sync"]
+    per = s["rules"].get(key, {})
+    lines = [f"**{s['tags'].get(key, key)}** — какие роли выдавать на каждом сервере:"]
+    for g in bot.guilds:
+        names = [g.get_role(x).name if g.get_role(x) else f"удалена ({x})" for x in per.get(str(g.id), [])]
+        lines.append(f"• {g.name}{' (контрольный)' if g.id == CONTROL_GUILD_ID else ''}: {', '.join(names) or '—'}")
+    return "\n".join(lines)[:2000]
+
+
+async def sync_start(i):
+    await i.response.send_message(sync_text(), view=SyncMenu(), ephemeral=True)
+
+
+async def show_sync(i):
+    await i.response.edit_message(content=sync_text(), view=SyncMenu())
+
+
+async def show_tags(i):
+    tags = bot.cfg["sync"]["tags"]
+    items = sorted(tags.items(), key=lambda kv: (kv[0][0] != "f", kv[1].lower()))
+
+    async def picked(i, key):
+        await i.response.edit_message(content=tag_text(key), view=TagMenu(key))
+
+    picker = Picker([(label, key) for key, label in items], picked,
+                    "**Роли по тегам** — выберите тег из таблицы:", back=show_sync)
+    await i.response.edit_message(content=picker.text(), view=picker)
+
+
+class SyncMenu(BaseView):
+    def __init__(self):
+        super().__init__(timeout=900)
+        on = bot.cfg["sync"]["auto"]
+        self.b_auto.label = "Выключить автосинхронизацию" if on else "Включить автосинхронизацию"
+        self.b_auto.emoji = "🔴" if on else "🟢"
+
+    @ui.button(label="Роли по тегам", emoji="🏷️", row=0)
+    async def b_tags(self, i, button):
+        await show_tags(i)
+
+    @ui.button(label="Предпросмотр и применение", emoji="🔍", style=discord.ButtonStyle.primary, row=0)
+    async def b_preview(self, i, button):
+        await i.response.defer()
+        try:
+            plan = await sheetsync.compute(full=True)
+        except Exception as ex:
+            return await i.edit_original_response(content=f"{sync_text()}\n\n❌ {ex}", view=SyncMenu())
+        lines = sheetsync.describe(plan)
+        head = "**Предпросмотр** — что изменится:" if plan["actions"] else "**Предпросмотр** — менять ничего не нужно."
+        text = head + ("\n" + "\n".join(lines) if lines else "")
+        if len(text) > 1950:
+            text = text[:1950] + "\n… (список длиннее, остальное применится так же)"
+        await i.edit_original_response(content=text, view=ApplyPlan(plan))
+
+    @ui.button(label="Обновить теги из таблицы", emoji="📋", row=1)
+    async def b_refresh(self, i, button):
+        await i.response.defer()
+        try:
+            before = len(bot.cfg["sync"]["tags"])
+            rows = await sheetsync.fetch_rows()
+            sheetsync.collect(rows)
+            await bot.save()
+        except Exception as ex:
+            return await i.edit_original_response(content=f"{sync_text()}\n\n❌ {ex}", view=SyncMenu())
+        new = len(bot.cfg["sync"]["tags"]) - before
+        await i.edit_original_response(
+            content=f"{sync_text()}\n\n✅ Строк с Discord-ником в таблице: {len(rows)}, новых тегов: {new}",
+            view=SyncMenu())
+
+    @ui.button(label="Включить автосинхронизацию", emoji="🟢", row=1)
+    async def b_auto(self, i, button):
+        await i.response.defer()
+        s = bot.cfg["sync"]
+        s["auto"] = not s["auto"]
+        await bot.save()
+        await i.edit_original_response(content=sync_text(), view=SyncMenu())
+
+
+class ApplyPlan(BaseView):
+    def __init__(self, plan):
+        super().__init__(timeout=900)
+        self.plan = plan
+        self.go.disabled = not plan["actions"]
+
+    @ui.button(label="Применить", emoji="✅", style=discord.ButtonStyle.success)
+    async def go(self, i, button):
+        self.stop()
+        await i.response.edit_message(content="Выдаю и снимаю роли…", view=None)
+        report = await sheetsync.execute(self.plan)
+        await sheetsync.post(["**Роли из таблицы**"] + report + self.plan["problems"])
+        await finish(i)
+
+    @ui.button(label="Назад", emoji="⬅️", style=discord.ButtonStyle.secondary)
+    async def back(self, i, button):
+        await show_sync(i)
+
+
+class TagMenu(BaseView):
+    def __init__(self, key):
+        super().__init__(timeout=900)
+        self.key = key
+        select = ui.Select(placeholder="Выберите сервер, чтобы указать роли…", row=0, options=[
+            discord.SelectOption(label=g.name[:100], value=str(g.id)) for g in bot.guilds[:25]])
+        select.callback = self.pick_guild
+        self.add_item(select)
+
+    async def pick_guild(self, i):
+        key, g = self.key, bot.get_guild(int(i.data["values"][0]))
+        label = bot.cfg["sync"]["tags"].get(key, key)
+
+        async def done(i, selected):
+            await i.response.defer()
+            per = bot.cfg["sync"]["rules"].setdefault(key, {})
+            if selected:
+                per[str(g.id)] = [int(x) for x in selected]
+            else:
+                per.pop(str(g.id), None)
+            await bot.save()
+            await i.edit_original_response(content=tag_text(key), view=TagMenu(key))
+
+        async def back(i):
+            await i.response.edit_message(content=tag_text(key), view=TagMenu(key))
+
+        items = [(r.name, r.id) for r in reversed(g.roles[1:]) if not r.managed]
+        current = bot.cfg["sync"]["rules"].get(key, {}).get(str(g.id), [])
+        picker = MultiPicker(items, current, f"**{label}** — роли на сервере **{g.name}**:", done, back=back)
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Очистить тег", emoji="🧹", row=1)
+    async def b_clear(self, i, button):
+        await i.response.defer()
+        bot.cfg["sync"]["rules"].pop(self.key, None)
+        await bot.save()
+        await i.edit_original_response(content=tag_text(self.key), view=TagMenu(self.key))
+
+    @ui.button(label="К тегам", emoji="⬅️", row=1)
+    async def b_back(self, i, button):
+        await show_tags(i)
+
+
 # ---------- главная панель ----------
 class PanelView(BaseView):
     def __init__(self):
@@ -1279,6 +1435,10 @@ class PanelView(BaseView):
     @ui.button(label="Состав", emoji="👥", style=discord.ButtonStyle.primary, custom_id="pn:roster", row=4)
     async def b_roster(self, i, b):
         await roster_start(i)
+
+    @ui.button(label="Роли из таблицы", emoji="🔗", style=discord.ButtonStyle.primary, custom_id="pn:sync", row=4)
+    async def b_sync(self, i, b):
+        await sync_start(i)
 
 
 async def ensure_panel(fresh=False):
