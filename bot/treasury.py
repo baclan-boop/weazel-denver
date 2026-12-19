@@ -1,6 +1,6 @@
 """Казна фракций: панель с кнопками, форма отчёта, принятие и отклонение."""
 import discord
-from discord import app_commands, ui
+from discord import ui
 
 TEXT = """**Важно к соблюдению:**
 - **Закупки** — прикладывайте скриншоты с **ценой и количеством** товаров.
@@ -185,73 +185,51 @@ class TextModal(ui.Modal, title="Текст панели казны"):
         await i.response.defer()
         bot.cfg["treasury_text"] = self.text.value
         await bot.save()
-        await i.followup.send("Сохранено. Обновите панели командой /казна_панель.")
+        await i.followup.send("Сохранено. Обновите панели кнопкой «Казна: панель» на панели управления.")
 
 
-def setup(client, command, ac_guild, valid_guild, ac_channel, ac_role):
+def ref(x):
+    return f"<#{x}>" if x else "нет"
+
+
+def summary(g):
+    t = conf(g.id)
+    return (f"**{g.name}**: название {t['name'] or g.name}\nпанель {ref(t['panel'])}, "
+            f"отчёты {ref(t['reports'] or t['panel'])}, отказы {ref(t['rejects'])}, роль `{t['role']}`")
+
+
+async def apply(g, new):
+    """Сохраняет настройки казны сервера. Смена канала панели сбрасывает id старого сообщения."""
+    t = conf(g.id)
+    if new.get("panel", t["panel"]) != t["panel"]:
+        t["message"] = 0
+    t.update(new)
+    await bot.save()
+
+
+async def publish(g):
+    """Отправляет или обновляет сообщение казны. Возвращает (получилось, текст)."""
+    t = conf(g.id)
+    channel = g.get_channel(t["panel"])
+    if not channel or not t["role"] or not t["rejects"]:
+        return False, "Сначала задайте канал панели, канал отказов и роль в настройках казны."
+    view = panel_view(t["name"] or g.name)
+    try:
+        try:
+            old = await channel.fetch_message(t["message"]) if t["message"] else None
+        except discord.NotFound:
+            old = None
+        if old:
+            await old.edit(view=view)
+        else:
+            t["message"] = (await channel.send(view=view)).id
+            await bot.save()
+    except discord.HTTPException as ex:
+        return False, f"Ошибка: {ex.text}"[:2000]
+    return True, f"{g.name}: панель {'обновлена' if old else 'отправлена'} в <#{channel.id}>"
+
+
+def setup(client):
     global bot
     bot = client
     bot.add_dynamic_items(NewButton, ReviewButton)
-
-    @command("казна", "Настройки казны сервера")
-    @app_commands.describe(название="Название фракции в заголовке", панель="Канал с кнопками",
-                           отчёты="Канал отчётов", отказы="Канал отклонений", роль="Роль проверяющих")
-    @app_commands.autocomplete(сервер=ac_guild, панель=ac_channel, отчёты=ac_channel,
-                               отказы=ac_channel, роль=ac_role)
-    async def treasury_cmd(i: discord.Interaction, сервер: str, название: app_commands.Range[str, 1, 80] = None,
-                           панель: str = None, отчёты: str = None, отказы: str = None, роль: str = None):
-        g = await valid_guild(i, сервер)
-        if not g:
-            return
-        new = {}
-        for key, value in (("panel", панель), ("reports", отчёты), ("rejects", отказы)):
-            if value is not None:
-                if not (value.isdigit() and isinstance(g.get_channel(int(value)), discord.TextChannel)):
-                    return await i.response.send_message("Такого канала на сервере нет.", ephemeral=True)
-                new[key] = int(value)
-        if роль is not None:
-            if not (роль.isdigit() and g.get_role(int(роль))):
-                return await i.response.send_message("Такой роли на сервере нет.", ephemeral=True)
-            new["role"] = int(роль)
-        if название:
-            new["name"] = название
-        await i.response.defer()
-        t = conf(g.id)
-        if new.get("panel", t["panel"]) != t["panel"]:
-            t["message"] = 0
-        t.update(new)
-        await bot.save()
-        ch = lambda x: f"<#{x}>" if x else "нет"
-        await i.followup.send(
-            f"**{g.name}**: название {t['name'] or g.name}\nпанель {ch(t['panel'])}, "
-            f"отчёты {ch(t['reports'] or t['panel'])}, отказы {ch(t['rejects'])}, роль `{t['role']}`")
-
-    @command("казна_панель", "Отправить или обновить сообщение казны")
-    @app_commands.autocomplete(сервер=ac_guild)
-    async def panel_cmd(i: discord.Interaction, сервер: str):
-        g = await valid_guild(i, сервер)
-        if not g:
-            return
-        t = conf(g.id)
-        channel = g.get_channel(t["panel"])
-        if not channel or not t["role"] or not t["rejects"]:
-            return await i.response.send_message("Сначала задайте панель, отказы и роль через /казна.", ephemeral=True)
-        await i.response.defer()
-        view = panel_view(t["name"] or g.name)
-        try:
-            try:
-                old = await channel.fetch_message(t["message"]) if t["message"] else None
-            except discord.NotFound:
-                old = None
-            if old:
-                await old.edit(view=view)
-            else:
-                t["message"] = (await channel.send(view=view)).id
-                await bot.save()
-        except discord.HTTPException as ex:
-            return await i.followup.send(f"Ошибка: {ex.text}"[:2000])
-        await i.followup.send(f"{g.name}: панель {'обновлена' if old else 'отправлена'} в <#{channel.id}>")
-
-    @command("казна_текст", "Изменить текст панели казны")
-    async def text_cmd(i: discord.Interaction):
-        await i.response.send_modal(TextModal())
