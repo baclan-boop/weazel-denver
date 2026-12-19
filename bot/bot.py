@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 import panel
+import roster
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 CONTROL_GUILD_ID = int(os.environ["CONTROL_GUILD_ID"])
@@ -33,6 +34,7 @@ DEFAULTS = {
     "user": 0,     # кого отмечать в результатах по умолчанию
     "polls": {},   # id сообщения -> {guild, channel, due}; ждут результата
     "panel": 0,    # id сообщения с панелью управления в канале управления
+    "roster": roster.default(),  # сообщение «Состав»: оформление, разделы и привязанные роли
 }
 
 
@@ -52,7 +54,12 @@ class Tree(app_commands.CommandTree):
 
 class Bot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        # Server Members Intent нужен для списка людей в «Составе». Должен быть включён и в
+        # Discord Developer Portal. MEMBERS_INTENT=0 выключает его (тогда «Состав» не работает).
+        intents.members = os.getenv("MEMBERS_INTENT", "1") != "0"
+        # участников в памяти не копим: «Состав» запрашивает список сам, раз в 5 минут
+        super().__init__(intents=intents, member_cache_flags=discord.MemberCacheFlags.none())
         self.tree = Tree(self)
         self.cfg = json.loads(json.dumps(DEFAULTS))
         self.lock = asyncio.Lock()
@@ -74,6 +81,7 @@ class Bot(discord.Client):
         self.scheduler.start()
         self.results.start()
         self.broadcasts.start()
+        self.roster_loop.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -227,6 +235,19 @@ class Bot(discord.Client):
 
     @broadcasts.before_loop
     async def before_broadcasts(self):
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=5)
+    async def roster_loop(self):
+        try:
+            ok, text = await roster.refresh()
+            if not ok and self.cfg["roster"]["channel"]:
+                print("roster:", text)
+        except Exception as ex:
+            print("roster error:", repr(ex))
+
+    @roster_loop.before_loop
+    async def before_roster(self):
         await self.wait_until_ready()
 
     def active(self):

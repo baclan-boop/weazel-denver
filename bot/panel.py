@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import discord
 from discord import ui
 
+import roster
 import treasury
 
 bot = None
@@ -23,7 +24,8 @@ PANEL_TEXT = (
     "**Опросы:** статус · предпросмотр · отправить · закрыть\n"
     "**Настройки:** сервер (канал, роль, вкл/выкл, текст, ветка, получатель, казна) · текст · расписание · получатель\n"
     "**Сообщения по расписанию:** новое · список · изменить · удалить · отправить\n"
-    "**Казна:** настройки · панель · текст"
+    "**Казна:** настройки · панель · текст\n"
+    "**Состав:** оформление · разделы · роли · канал"
 )
 
 
@@ -31,6 +33,7 @@ def setup(client, guild_id, channel_id, access):
     global bot, CONTROL_GUILD_ID, CONTROL_CHANNEL_ID, allowed
     bot, CONTROL_GUILD_ID, CONTROL_CHANNEL_ID, allowed = client, guild_id, channel_id, access
     treasury.setup(client)
+    roster.setup(client, guild_id)
 
 
 # ---------- общие мелочи ----------
@@ -830,6 +833,372 @@ async def treasury_panel_pick(i, value):
         await say(i, text)
 
 
+# ---------- состав ----------
+def rcfg():
+    return bot.cfg["roster"]
+
+
+def find_section(sid):
+    return next((s for s in rcfg()["sections"] if str(s["id"]) == str(sid)), None)
+
+
+def roles_text(s):
+    return ", ".join(f"<@&{x}>" for x in s["roles"]) or "не привязаны"
+
+
+def roster_text():
+    r = rcfg()
+    lines = ["**Состав**",
+             f"Заголовок: {r['title'] or '—'}",
+             f"Описание: {r['description'][:100] or '—'}",
+             f"Подвал: {r['footer'] or '—'} · дата и время обновления",
+             f"Цвет: `#{r['color']:06X}` · Канал: {'<#%s>' % r['channel'] if r['channel'] else 'не выбран'}",
+             "", "**Разделы** — выберите в списке, чтобы настроить:"]
+    for n, s in enumerate(r["sections"], 1):
+        lines.append(f"{n}. **{s['name']}**{' (в ряд)' if s['inline'] else ''} — {roles_text(s)}")
+    return "\n".join(lines)[:2000]
+
+
+def section_text(s):
+    sections = rcfg()["sections"]
+    n = sections.index(s) + 1 if s in sections else "?"
+    return (f"**Раздел {n}: {s['name']}**\nРоли: {roles_text(s)}\n"
+            f"Текст над списком: {s['text'] or '—'}\n"
+            f"Показ: {'в ряд с соседними' if s['inline'] else 'отдельной строкой'}\n\n"
+            f"Люди с привязанными ролями выводятся в разделе списком.")[:2000]
+
+
+async def push():
+    """Обновить сообщение состава после изменения настроек (ошибки только в лог)."""
+    try:
+        ok, text = await roster.refresh(force=True)
+        if not ok:
+            print("roster:", text)
+    except Exception as ex:
+        print("roster error:", repr(ex))
+
+
+async def roster_start(i):
+    await i.response.send_message(roster_text(), view=RosterMenu(), ephemeral=True)
+
+
+async def show_roster(i):
+    await i.response.edit_message(content=roster_text(), view=RosterMenu())
+
+
+class MultiPicker(BaseView):
+    """Выбор нескольких пунктов со страницами по 25. Выбор не теряется при смене страницы."""
+
+    def __init__(self, items, selected, title, on_done, back=None):
+        super().__init__(timeout=900)
+        self.items = [((str(l) or "—")[:100], str(v)) for l, v in items]
+        self.names = {v: l for l, v in self.items}
+        self.selected = {str(x) for x in selected} & set(self.names)
+        self.shown, self.title, self.on_done, self.back = self.items, title, on_done, back
+        self.page, self.query = 0, ""
+        self.render()
+
+    def pages(self):
+        return max(1, -(-len(self.shown) // 25))
+
+    def chunk(self):
+        self.page = max(0, min(self.page, self.pages() - 1))
+        return self.shown[self.page * 25:(self.page + 1) * 25]
+
+    def text(self):
+        text = f"{self.title}\nВыбрано: {len(self.selected)}"
+        if self.selected:
+            text += " — " + ", ".join(sorted((self.names[v] for v in self.selected), key=str.lower))
+        if self.query:
+            text += f"\nПоиск: «{self.query}»"
+        if self.pages() > 1:
+            text += f"\nСтраница {self.page + 1} из {self.pages()}"
+        if not self.shown:
+            text += "\nНичего не найдено."
+        return text[:2000]
+
+    def render(self):
+        self.clear_items()
+        chunk = self.chunk()
+        if chunk:
+            select = ui.Select(placeholder="Отметьте нужное на этой странице", row=0, min_values=0,
+                               max_values=len(chunk), options=[
+                                   discord.SelectOption(label=l, value=v, default=v in self.selected)
+                                   for l, v in chunk])
+            select.callback = self.chosen
+            self.add_item(select)
+        if self.pages() > 1:
+            for emoji, step, off in (("◀️", -1, self.page == 0), ("▶️", 1, self.page >= self.pages() - 1)):
+                button = ui.Button(emoji=emoji, row=1, disabled=off)
+                button.callback = self.turner(step)
+                self.add_item(button)
+        if len(self.items) > 25:
+            button = ui.Button(label="Поиск", emoji="🔍", row=1)
+            button.callback = self.search
+            self.add_item(button)
+        done = ui.Button(label="Готово", emoji="✅", style=discord.ButtonStyle.success, row=2)
+        done.callback = self.finish_pick
+        self.add_item(done)
+        clear = ui.Button(label="Сбросить всё", emoji="🧹", row=2)
+        clear.callback = self.clear_all
+        self.add_item(clear)
+        if self.back:
+            button = ui.Button(label="Назад", emoji="⬅️", row=2)
+            button.callback = self.go_back
+            self.add_item(button)
+
+    def turner(self, step):
+        async def turn(i):
+            self.page += step
+            self.render()
+            await i.response.edit_message(content=self.text(), view=self)
+        return turn
+
+    async def chosen(self, i):
+        page = {v for _, v in self.chunk()}
+        self.selected = (self.selected - page) | set(i.data["values"])
+        self.render()
+        await i.response.edit_message(content=self.text(), view=self)
+
+    async def clear_all(self, i):
+        self.selected.clear()
+        self.render()
+        await i.response.edit_message(content=self.text(), view=self)
+
+    async def search(self, i):
+        await i.response.send_modal(FilterModal(self))
+
+    async def finish_pick(self, i):
+        await self.on_done(i, sorted(self.selected))
+
+    async def go_back(self, i):
+        await self.back(i)
+
+
+class FilterModal(BaseModal, title="Поиск"):
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.q = ui.TextInput(label="Часть названия", required=False, max_length=100)
+        self.add_item(self.q)
+
+    async def on_submit(self, i):
+        v, q = self.view, self.q.value.strip()
+        v.shown = [it for it in v.items if q.lower() in it[0].lower() or q in it[1]] if q else v.items
+        v.query, v.page = q, 0
+        v.render()
+        await i.response.edit_message(content=v.text(), view=v)
+
+
+class RosterMenu(BaseView):
+    def __init__(self):
+        super().__init__(timeout=900)
+        sections = rcfg()["sections"]
+        if sections:
+            select = ui.Select(placeholder="Настроить раздел…", row=0, options=[
+                discord.SelectOption(label=f"{n}. {s['name']}"[:100], value=str(s["id"]))
+                for n, s in enumerate(sections[:25], 1)])
+            select.callback = self.pick
+            self.add_item(select)
+
+    async def pick(self, i):
+        s = find_section(i.data["values"][0])
+        if not s:
+            return await show_roster(i)
+        await i.response.edit_message(content=section_text(s), view=SectionMenu(s))
+
+    @ui.button(label="Оформление", emoji="✏️", row=1)
+    async def b_design(self, i, button):
+        await i.response.send_modal(DesignModal())
+
+    @ui.button(label="Канал", emoji="📍", row=1)
+    async def b_channel(self, i, button):
+        guild = bot.get_guild(CONTROL_GUILD_ID)
+
+        async def picked(i, value):
+            ch = guild.get_channel(int(value))
+            if not isinstance(ch, discord.TextChannel):
+                return await i.response.edit_message(content="Такого текстового канала нет.", view=RosterMenu())
+            await i.response.defer()
+            r = rcfg()
+            if r["message"] and r["channel"]:  # старое сообщение из прежнего канала убираем
+                try:
+                    await bot.get_channel(r["channel"]).get_partial_message(r["message"]).delete()
+                except (discord.HTTPException, AttributeError):
+                    pass
+            r["channel"], r["message"] = ch.id, 0
+            await bot.save()
+            ok, text = await roster.refresh(force=True)
+            await i.edit_original_response(content=f"{roster_text()}\n\n{'✅' if ok else '❌'} {text}",
+                                           view=RosterMenu())
+
+        picker = Picker([(f"#{c.name}", c.id) for c in guild.text_channels], picked,
+                        "**Состав** — канал для сообщения (на контрольном сервере):", back=show_roster)
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Раздел", emoji="➕", row=1)
+    async def b_add(self, i, button):
+        if len(rcfg()["sections"]) >= 25:
+            return await i.response.send_message("Разделов не может быть больше 25.", ephemeral=True)
+        await i.response.send_modal(SectionModal(None))
+
+    @ui.button(label="Обновить сейчас", emoji="🔄", style=discord.ButtonStyle.primary, row=1)
+    async def b_refresh(self, i, button):
+        await i.response.defer()
+        ok, text = await roster.refresh(force=True)
+        await i.edit_original_response(content=f"{roster_text()}\n\n{'✅' if ok else '❌'} {text}",
+                                       view=RosterMenu())
+
+
+class DesignModal(BaseModal, title="Оформление состава"):
+    def __init__(self):
+        super().__init__()
+        r = rcfg()
+        self.heading = ui.TextInput(label="Заголовок (шапка)", default=r["title"] or None, max_length=256)
+        self.desc = ui.TextInput(label="Описание под заголовком (можно ссылку)", default=r["description"] or None,
+                                 required=False, style=discord.TextStyle.paragraph, max_length=1000)
+        self.footer = ui.TextInput(label="Подвал (дата и время добавляются сами)", default=r["footer"] or None,
+                                   required=False, max_length=100)
+        self.color = ui.TextInput(label="Цвет полоски, HEX (например 5E35B1)", default=f"{r['color']:06X}",
+                                  max_length=7)
+        for item in (self.heading, self.desc, self.footer, self.color):
+            self.add_item(item)
+
+    async def on_submit(self, i):
+        code = self.color.value.strip().lstrip("#")
+        try:
+            if len(code) != 6:
+                raise ValueError
+            color = int(code, 16)
+        except ValueError:
+            return await i.response.send_message("Цвет — 6 символов 0–9 и A–F, например 5E35B1.", ephemeral=True)
+        await i.response.defer()
+        r = rcfg()
+        r.update(title=self.heading.value.strip(), description=self.desc.value.strip(),
+                 footer=self.footer.value.strip(), color=color)
+        await bot.save()
+        await i.edit_original_response(content=roster_text(), view=RosterMenu())
+        await push()
+
+
+class SectionModal(BaseModal, title="Раздел состава"):
+    def __init__(self, section):
+        super().__init__()
+        self.section = section  # None — новый раздел
+        self.title_in = ui.TextInput(label="Название раздела", default=section["name"] if section else None,
+                                     max_length=100)
+        self.extra = ui.TextInput(label="Текст над списком людей (необязательно)",
+                                  default=(section["text"] or None) if section else None, required=False,
+                                  style=discord.TextStyle.paragraph, max_length=300)
+        self.add_item(self.title_in)
+        self.add_item(self.extra)
+
+    async def on_submit(self, i):
+        name = self.title_in.value.strip()
+        if not name:
+            return await i.response.send_message("Название не может быть пустым.", ephemeral=True)
+        await i.response.defer()
+        r = rcfg()
+        if self.section is None:
+            s = {"id": r["next_id"], "name": name, "roles": [], "text": self.extra.value.strip(), "inline": False}
+            r["next_id"] += 1
+            r["sections"].append(s)
+        else:
+            s = self.section
+            s["name"], s["text"] = name, self.extra.value.strip()
+        await bot.save()
+        await i.edit_original_response(content=section_text(s), view=SectionMenu(s))
+        await push()
+
+
+class SectionMenu(BaseView):
+    def __init__(self, s):
+        super().__init__(timeout=900)
+        self.s = s
+        self.b_inline.label = "Показывать отдельной строкой" if s["inline"] else "Показывать в ряд"
+
+    async def apply(self, i):
+        """После изменения: сохранить, вернуть меню раздела и обновить сообщение состава."""
+        await bot.save()
+        await i.edit_original_response(content=section_text(self.s), view=SectionMenu(self.s))
+        await push()
+
+    @ui.button(label="Название и текст", emoji="✏️", row=0)
+    async def b_name(self, i, button):
+        await i.response.send_modal(SectionModal(self.s))
+
+    @ui.button(label="Роли", emoji="🏷️", row=0)
+    async def b_roles(self, i, button):
+        s, guild = self.s, bot.get_guild(CONTROL_GUILD_ID)
+
+        async def done(i, selected):
+            await i.response.defer()
+            s["roles"] = [int(x) for x in selected]
+            await bot.save()
+            await i.edit_original_response(content=section_text(s), view=SectionMenu(s))
+            await push()
+
+        async def back(i):
+            await i.response.edit_message(content=section_text(s), view=SectionMenu(s))
+
+        items = [(r.name, r.id) for r in reversed(guild.roles[1:])]
+        picker = MultiPicker(items, s["roles"], f"**{s['name']}** — роли, люди с которыми попадут в раздел:",
+                             done, back=back)
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Выше", emoji="⬆️", row=1)
+    async def b_up(self, i, button):
+        await self.move(i, -1)
+
+    @ui.button(label="Ниже", emoji="⬇️", row=1)
+    async def b_down(self, i, button):
+        await self.move(i, 1)
+
+    async def move(self, i, step):
+        await i.response.defer()
+        sections = rcfg()["sections"]
+        n = sections.index(self.s)
+        m = n + step
+        if 0 <= m < len(sections):
+            sections[n], sections[m] = sections[m], sections[n]
+        await self.apply(i)
+
+    @ui.button(label="Показывать в ряд", emoji="↔️", row=1)
+    async def b_inline(self, i, button):
+        await i.response.defer()
+        self.s["inline"] = not self.s["inline"]
+        await self.apply(i)
+
+    @ui.button(label="Удалить раздел", emoji="🗑️", style=discord.ButtonStyle.danger, row=2)
+    async def b_delete(self, i, button):
+        await i.response.edit_message(content=f"Удалить раздел **{self.s['name']}**?", view=DeleteSection(self.s))
+
+    @ui.button(label="К составу", emoji="⬅️", row=2)
+    async def b_back(self, i, button):
+        await show_roster(i)
+
+
+class DeleteSection(BaseView):
+    def __init__(self, s):
+        super().__init__(timeout=120)
+        self.s = s
+
+    @ui.button(label="Удалить", style=discord.ButtonStyle.danger)
+    async def yes(self, i, button):
+        self.stop()
+        await i.response.defer()
+        if self.s in rcfg()["sections"]:
+            rcfg()["sections"].remove(self.s)
+        await bot.save()
+        await i.edit_original_response(content=roster_text(), view=RosterMenu())
+        await push()
+
+    @ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, i, button):
+        self.stop()
+        await i.response.edit_message(content=section_text(self.s), view=SectionMenu(self.s))
+
+
 # ---------- главная панель ----------
 class PanelView(BaseView):
     def __init__(self):
@@ -906,6 +1275,10 @@ class PanelView(BaseView):
     @ui.button(label="Казна: текст", emoji="📝", style=discord.ButtonStyle.success, custom_id="pn:ttext", row=3)
     async def b_ttext(self, i, b):
         await i.response.send_modal(treasury.TextModal())
+
+    @ui.button(label="Состав", emoji="👥", style=discord.ButtonStyle.primary, custom_id="pn:roster", row=4)
+    async def b_roster(self, i, b):
+        await roster_start(i)
 
 
 async def ensure_panel(fresh=False):
