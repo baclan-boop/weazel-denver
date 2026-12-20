@@ -1293,6 +1293,7 @@ class SyncMenu(BaseView):
         await i.edit_original_response(content=sync_text(), view=SyncMenu())
 
 
+
 class ApplyPlan(BaseView):
     def __init__(self, plan):
         super().__init__(timeout=900)

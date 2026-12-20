@@ -1,4 +1,7 @@
 """Казна фракций: панель с кнопками, форма отчёта, принятие и отклонение."""
+import asyncio
+import io
+
 import discord
 from discord import ui
 
@@ -20,6 +23,10 @@ GREY, GREEN, RED = 0x4E5058, 0x57F287, 0xED4245
 NONE = discord.AllowedMentions.none()
 bot = None
 busy = set()  # отчёты, которые прямо сейчас проверяются
+waiting = set()  # (канал, человек): кто сейчас присылает скриншоты в чат
+MAX_SHOTS = 10  # скриншотов в одном отчёте
+CHAT_WAIT = 180  # сколько секунд ждём первый скриншот в чате
+CHAT_GRACE = 6  # пауза после последнего сообщения со скриншотами: дальше отчёт уходит сам
 
 
 def conf(gid):
@@ -86,55 +93,191 @@ async def finish(message, reviewer, color):
         busy.discard(message.id)
 
 
+def is_image(a):
+    return (a.content_type or "").startswith("image/")
+
+
+def shot_files(shots):
+    """[(имя файла, байты)] -> файлы для отправки, как раньше shot0.png, shot1.jpg…"""
+    files = []
+    for n, (name, data) in enumerate(shots):
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else "png"
+        files.append(discord.File(io.BytesIO(data), filename=f"shot{n}.{ext}"))
+    return files
+
+
+async def send_report(guild, author, kind, who, passport, amount, reason, files):
+    """Публикует отчёт в канале казны. Возвращает (получилось, ссылка на отчёт или текст ошибки)."""
+    t = conf(guild.id)
+    channel = guild.get_channel(t["reports"] or t["panel"])
+    text = (f"**Заполнил**\n- {author.mention} | {who}\n"
+            f"**Номер паспорта**\n- {passport}\n"
+            f"**Сумма**\n- {amount}\n**Причина**\n- {reason}")
+    try:
+        box = ui.Container(accent_colour=GREY, id=2)
+        box.add_item(ui.TextDisplay(f"## Отчет о {KINDS[kind]} | {t['name'] or guild.name} | <@&{t['role']}>", id=1))
+        box.add_item(ui.TextDisplay(f"{text}\n{discord.utils.format_dt(discord.utils.utcnow(), 'F')}"))
+        if files:
+            box.add_item(ui.MediaGallery(*[discord.MediaGalleryItem(f) for f in files]))
+        box.add_item(ui.Separator())
+        box.add_item(ui.ActionRow(ReviewButton("ok", author.id), ReviewButton("no", author.id)))
+        view = ui.LayoutView(timeout=None)
+        view.add_item(box)
+        msg = await channel.send(view=view, files=files,
+                                 allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
+    except discord.HTTPException as ex:
+        return False, ex.text
+    return True, msg.jump_url
+
+
 class ReportModal(ui.Modal):
     def __init__(self, kind):
         super().__init__(title="Отчет о " + KINDS[kind])
         self.kind = kind
-        self.who = ui.TextInput(placeholder="Leader | Hugo Shelbi", max_length=80)
-        self.passport = ui.TextInput(max_length=15)
+        self.who = ui.TextInput(placeholder="Leader | Hugo Shelbi | 123456", max_length=100)
         self.amount = ui.TextInput(max_length=15)
         self.reason = ui.TextInput(style=discord.TextStyle.paragraph, max_length=1000)
-        self.files = ui.FileUpload(required=False, max_values=10)
-        for label, item in (("Ранг и ник", self.who), ("Номер паспорта", self.passport),
-                            ("Сумма", self.amount), ("Причина", self.reason), ("Скриншоты", self.files)):
-            self.add_item(ui.Label(text=label, component=item))
+        self.files = ui.FileUpload(required=False, max_values=MAX_SHOTS)
+        self.chat = ui.Checkbox()
+        # В окне не больше 5 элементов, поэтому ранг, ник и номер паспорта в одном поле, через «|».
+        self.add_item(ui.Label(text="Ранг, ник и номер паспорта", component=self.who))
+        self.add_item(ui.Label(text="Сумма", component=self.amount))
+        self.add_item(ui.Label(text="Причина", component=self.reason))
+        self.add_item(ui.Label(text="Скриншоты", component=self.files))
+        self.add_item(ui.Label(text="Отправить скриншоты в чат", component=self.chat,
+                               description="Файлы в окне не нужны: бот дождётся скриншотов в этом канале"))
 
     async def on_submit(self, i):
         await i.response.defer(ephemeral=True, thinking=True)
         t = conf(i.guild_id)
         channel = i.guild.get_channel(t["reports"] or t["panel"])
         amount = self.amount.value.replace(" ", "").replace(".", "")
-        text = (f"**Заполнил**\n- {i.user.mention} | {self.who.value}\n"
-                f"**Номер паспорта**\n- {self.passport.value}\n"
-                f"**Сумма**\n- {amount}\n**Причина**\n- {self.reason.value}")
-        copy = f"Ваш текст:\n{self.who.value} | {self.passport.value} | {self.amount.value}\n{self.reason.value}"
+        head, _, passport = self.who.value.rpartition("|")
+        who, passport = head.strip(), passport.strip()
+        copy = f"Ваш текст:\n{self.who.value} | {self.amount.value}\n{self.reason.value}"
         if not channel or not t["role"]:
             return await i.followup.send("Казна ещё не настроена.\n" + copy, ephemeral=True)
+        if not who or not passport.isdigit():
+            return await i.followup.send("Укажите ранг, ник и номер паспорта через «|», паспорт в конце, "
+                                         "например: Leader | Hugo Shelbi | 123456. Подайте ещё раз.\n" + copy,
+                                         ephemeral=True)
         if not amount.isdigit():
             return await i.followup.send("Сумма должна быть числом. Подайте ещё раз.\n" + copy, ephemeral=True)
-        if any(not (a.content_type or "").startswith("image/") for a in self.files.values):
+        if any(not is_image(a) for a in self.files.values):
             return await i.followup.send("Прикладывать можно только картинки.\n" + copy, ephemeral=True)
+        data = {"kind": self.kind, "who": who, "passport": passport, "amount": amount,
+                "reason": self.reason.value, "copy": copy}
         try:
-            files = []
-            for n, a in enumerate(self.files.values):
-                ext = a.filename.rsplit(".", 1)[-1].lower() if "." in a.filename else "png"
-                files.append(await a.to_file())
-                files[-1].filename = f"shot{n}.{ext}"
-            box = ui.Container(accent_colour=GREY, id=2)
-            box.add_item(ui.TextDisplay(
-                f"## Отчет о {KINDS[self.kind]} | {t['name'] or i.guild.name} | <@&{t['role']}>", id=1))
-            box.add_item(ui.TextDisplay(f"{text}\n{discord.utils.format_dt(discord.utils.utcnow(), 'F')}"))
-            if files:
-                box.add_item(ui.MediaGallery(*[discord.MediaGalleryItem(f) for f in files]))
-            box.add_item(ui.Separator())
-            box.add_item(ui.ActionRow(ReviewButton("ok", i.user.id), ReviewButton("no", i.user.id)))
-            view = ui.LayoutView(timeout=None)
-            view.add_item(box)
-            msg = await channel.send(view=view, files=files,
-                                     allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
+            shots = [(a.filename, await a.read()) for a in self.files.values]
         except discord.HTTPException as ex:
-            return await i.followup.send(f"Не удалось отправить: {ex.text}\n{copy}"[:2000], ephemeral=True)
-        await i.followup.send(f"Отчёт отправлен: {msg.jump_url}", ephemeral=True)
+            return await i.followup.send(f"Не удалось получить файлы: {ex.text}\n{copy}"[:2000], ephemeral=True)
+        if self.chat.value:  # скриншоты пришлют сообщениями в этот канал
+            view = ChatWait(i, data, shots)
+            return await i.followup.send(
+                "Форма принята. Нажмите «Продолжить» и отправьте скриншоты в этот канал: бот заберёт их, "
+                "удалит ваши сообщения и отправит отчёт.", view=view, ephemeral=True)
+        ok, result = await send_report(i.guild, i.user, **data_args(data), files=shot_files(shots))
+        if not ok:
+            return await i.followup.send(f"Не удалось отправить: {result}\n{copy}"[:2000], ephemeral=True)
+        await i.followup.send(f"Отчёт отправлен: {result}", ephemeral=True)
+
+
+def data_args(d):
+    return {k: d[k] for k in ("kind", "who", "passport", "amount", "reason")}
+
+
+class ChatWait(ui.View):
+    """Скриншоты в чате: «Продолжить» начинает ожидание, дальше бот делает всё сам."""
+
+    def __init__(self, i, data, shots):
+        super().__init__(timeout=900)
+        self.guild, self.channel, self.user = i.guild, i.channel, i.user
+        self.data, self.shots, self.messages = data, shots, []
+        self.started = False
+        self.cancel = asyncio.Event()
+
+    async def interaction_check(self, i):
+        if i.user.id == self.user.id:
+            return True
+        await i.response.send_message("Это чужая заявка.", ephemeral=True)
+        return False
+
+    def check(self, m):
+        return (m.author.id == self.user.id and m.channel.id == self.channel.id
+                and any(is_image(a) for a in m.attachments))
+
+    @ui.button(label="Продолжить", style=discord.ButtonStyle.primary)
+    async def go(self, i, button):
+        key = (self.channel.id, self.user.id)
+        if self.started or key in waiting:
+            return await i.response.send_message("Вы уже отправляете скриншоты.", ephemeral=True)
+        self.started = True
+        waiting.add(key)
+        self.remove_item(button)
+        await i.response.edit_message(
+            content=(f"Отправьте скриншоты в этот канал (до {CHAT_WAIT // 60} минут, не больше {MAX_SHOTS}). "
+                     f"Бот заберёт их, удалит ваши сообщения и отправит отчёт."), view=self)
+        try:
+            await self.run(i)
+        finally:
+            waiting.discard(key)
+
+    @ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def stop_it(self, i, button):
+        self.cancel.set()
+        self.stop()
+        await i.response.edit_message(content="Отменено. Отчёт не отправлен.\n" + self.data["copy"][:1800], view=None)
+
+    async def collect(self, i):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CHAT_WAIT
+        while len(self.shots) < MAX_SHOTS:
+            left = CHAT_GRACE if self.messages else deadline - loop.time()
+            if left <= 0:
+                break
+            got = asyncio.ensure_future(bot.wait_for("message", check=self.check))
+            stop = asyncio.ensure_future(self.cancel.wait())
+            done, pending = await asyncio.wait({got, stop}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            if stop in done or got not in done:
+                break
+            msg = got.result()
+            self.messages.append(msg)
+            for a in msg.attachments:  # запоминаем сразу: после удаления сообщения ссылка перестаёт работать
+                if is_image(a) and len(self.shots) < MAX_SHOTS:
+                    self.shots.append((a.filename, await a.read()))
+            await i.edit_original_response(
+                content=f"Получено скриншотов: {len(self.shots)}. Если есть ещё, отправляйте; иначе через пару секунд "
+                        f"отчёт уйдёт сам.")
+
+    async def run(self, i):
+        try:
+            await self.collect(i)
+        except discord.HTTPException as ex:
+            return await i.edit_original_response(
+                content=f"Не удалось получить скриншоты: {ex.text}\n{self.data['copy']}"[:2000], view=None)
+        if self.cancel.is_set():
+            return
+        if not self.shots:
+            return await i.edit_original_response(
+                content="Скриншоты не пришли, отчёт не отправлен. Подайте заново.\n" + self.data["copy"][:1800],
+                view=None)
+        no_rights = False
+        for m in self.messages:  # сообщения со скриншотами убираем из канала
+            try:
+                await m.delete()
+            except discord.Forbidden:
+                no_rights = True
+            except discord.HTTPException:
+                pass
+        ok, result = await send_report(self.guild, self.user, **data_args(self.data), files=shot_files(self.shots))
+        if not ok:
+            return await i.edit_original_response(
+                content=f"Не удалось отправить: {result}\n{self.data['copy']}"[:2000], view=None)
+        note = "\n⚠️ Ваши сообщения со скриншотами удалить не удалось: боту нужно право «Управлять сообщениями»." \
+            if no_rights else ""
+        await i.edit_original_response(content=f"Отчёт отправлен: {result}{note}", view=None)
 
 
 class RejectModal(ui.Modal, title="Отклонить отчёт"):

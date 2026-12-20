@@ -60,6 +60,9 @@ class Bot(discord.Client):
         # Server Members Intent нужен для списка людей в «Составе». Должен быть включён и в
         # Discord Developer Portal. MEMBERS_INTENT=0 выключает его (тогда «Состав» не работает).
         intents.members = os.getenv("MEMBERS_INTENT", "1") != "0"
+        # Message Content Intent нужен казне: бот читает скриншоты, которые игрок присылает в канал. Должен быть
+        # включён и в Developer Portal. MESSAGE_CONTENT=0 выключает его (тогда «скриншоты в чат» не работают).
+        intents.message_content = os.getenv("MESSAGE_CONTENT", "1") != "0"
         # участников в памяти не копим: «Состав» запрашивает список сам, раз в 5 минут
         super().__init__(intents=intents, member_cache_flags=discord.MemberCacheFlags.none())
         self.tree = Tree(self)

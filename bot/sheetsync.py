@@ -154,7 +154,7 @@ async def compute(full=False):
             target.setdefault(uid, {}).setdefault(gid, set()).update(roles)
         target.setdefault(uid, {})
     guilds = {g.id: g for g in bot.guilds}
-    managed = {}
+    managed = {}  # роли из правил по серверам: их бот приводит в соответствие с таблицей
     for per in s["rules"].values():
         for gid, roles in per.items():
             managed.setdefault(int(gid), set()).update(roles)
