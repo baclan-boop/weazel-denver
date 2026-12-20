@@ -1,6 +1,7 @@
 """Казна фракций: панель с кнопками, форма отчёта, принятие и отклонение."""
 import asyncio
 import io
+import re
 
 import discord
 from discord import ui
@@ -93,6 +94,20 @@ async def finish(message, reviewer, color):
         busy.discard(message.id)
 
 
+def split_who(text):
+    """«Leader Hugo Shelbi 123456» или «Leader | Hugo Shelbi | 123456»: паспорт — число отдельным словом
+    в конце (или в начале). Возвращает (ранг и ник, паспорт) или (\"\", \"\"), если паспорта не нашли."""
+    text = text.strip()
+    for pattern in (r"^(.*?)(?:^|[\s|,;:/])(\d{1,15})\s*$", r"^\s*(\d{1,15})(?:[\s|,;:/]+)(.*)$"):
+        m = re.search(pattern, text, re.S)
+        if m:
+            who, passport = (m.group(1), m.group(2)) if pattern.startswith("^(.*?)") else (m.group(2), m.group(1))
+            who = who.strip(" |,;:/-\n")
+            if who:
+                return who, passport
+    return "", ""
+
+
 def is_image(a):
     return (a.content_type or "").startswith("image/")
 
@@ -134,12 +149,12 @@ class ReportModal(ui.Modal):
     def __init__(self, kind):
         super().__init__(title="Отчет о " + KINDS[kind])
         self.kind = kind
-        self.who = ui.TextInput(placeholder="Leader | Hugo Shelbi | 123456", max_length=100)
+        self.who = ui.TextInput(placeholder="Leader Hugo Shelbi 123456", max_length=100)
         self.amount = ui.TextInput(max_length=15)
         self.reason = ui.TextInput(style=discord.TextStyle.paragraph, max_length=1000)
         self.files = ui.FileUpload(required=False, max_values=MAX_SHOTS)
         self.chat = ui.Checkbox()
-        # В окне не больше 5 элементов, поэтому ранг, ник и номер паспорта в одном поле, через «|».
+        # В окне не больше 5 элементов, поэтому ранг, ник и номер паспорта в одном поле (паспорт числом в конце).
         self.add_item(ui.Label(text="Ранг, ник и номер паспорта", component=self.who))
         self.add_item(ui.Label(text="Сумма", component=self.amount))
         self.add_item(ui.Label(text="Причина", component=self.reason))
@@ -152,14 +167,13 @@ class ReportModal(ui.Modal):
         t = conf(i.guild_id)
         channel = i.guild.get_channel(t["reports"] or t["panel"])
         amount = self.amount.value.replace(" ", "").replace(".", "")
-        head, _, passport = self.who.value.rpartition("|")
-        who, passport = head.strip(), passport.strip()
+        who, passport = split_who(self.who.value)
         copy = f"Ваш текст:\n{self.who.value} | {self.amount.value}\n{self.reason.value}"
         if not channel or not t["role"]:
             return await i.followup.send("Казна ещё не настроена.\n" + copy, ephemeral=True)
-        if not who or not passport.isdigit():
-            return await i.followup.send("Укажите ранг, ник и номер паспорта через «|», паспорт в конце, "
-                                         "например: Leader | Hugo Shelbi | 123456. Подайте ещё раз.\n" + copy,
+        if not who:
+            return await i.followup.send("Укажите ранг, ник и номер паспорта, паспорт числом в конце, "
+                                         "например: Leader Hugo Shelbi 123456. Подайте ещё раз.\n" + copy,
                                          ephemeral=True)
         if not amount.isdigit():
             return await i.followup.send("Сумма должна быть числом. Подайте ещё раз.\n" + copy, ephemeral=True)
