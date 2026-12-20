@@ -26,8 +26,7 @@ bot = None
 busy = set()  # отчёты, которые прямо сейчас проверяются
 waiting = set()  # (канал, человек): кто сейчас присылает скриншоты в чат
 MAX_SHOTS = 10  # скриншотов в одном отчёте
-CHAT_WAIT = 180  # сколько секунд ждём первый скриншот в чате
-CHAT_GRACE = 6  # пауза после последнего сообщения со скриншотами: дальше отчёт уходит сам
+CHAT_WAIT = 600  # сколько секунд даём на отправку скриншотов в чат после «Продолжить»
 
 
 def conf(gid):
@@ -188,8 +187,9 @@ class ReportModal(ui.Modal):
         if self.chat.value:  # скриншоты пришлют сообщениями в этот канал
             view = ChatWait(i, data, shots)
             return await i.followup.send(
-                "Форма принята. Нажмите «Продолжить» и отправьте скриншоты в этот канал: бот заберёт их, "
-                "удалит ваши сообщения и отправит отчёт.", view=view, ephemeral=True)
+                "Форма принята. Нажмите «Продолжить», отправьте скриншоты в этот канал и нажмите "
+                "«Отправить отчёт»: бот заберёт скриншоты, удалит ваши сообщения и отправит отчёт.",
+                view=view, ephemeral=True)
         ok, result = await send_report(i.guild, i.user, **data_args(data), files=shot_files(shots))
         if not ok:
             return await i.followup.send(f"Не удалось отправить: {result}\n{copy}"[:2000], ephemeral=True)
@@ -201,14 +201,16 @@ def data_args(d):
 
 
 class ChatWait(ui.View):
-    """Скриншоты в чате: «Продолжить» начинает ожидание, дальше бот делает всё сам."""
+    """Скриншоты в чате: «Продолжить» начинает приём, «Отправить отчёт» его заканчивает."""
 
     def __init__(self, i, data, shots):
-        super().__init__(timeout=900)
+        super().__init__(timeout=1500)
         self.guild, self.channel, self.user = i.guild, i.channel, i.user
         self.data, self.shots, self.messages = data, shots, []
         self.started = False
-        self.cancel = asyncio.Event()
+        self.action = None  # "send" или "cancel"
+        self.event = asyncio.Event()
+        self.remove_item(self.send_now)  # появится после «Продолжить»
 
     async def interaction_check(self, i):
         if i.user.id == self.user.id:
@@ -220,6 +222,12 @@ class ChatWait(ui.View):
         return (m.author.id == self.user.id and m.channel.id == self.channel.id
                 and any(is_image(a) for a in m.attachments))
 
+    def status(self):
+        text = (f"Отправляйте скриншоты в этот канал (до {MAX_SHOTS} штук, у вас {CHAT_WAIT // 60} минут). "
+                f"Когда всё отправите, нажмите «Отправить отчёт»: бот заберёт скриншоты и удалит ваши сообщения.\n"
+                f"Получено скриншотов: {len(self.shots)}")
+        return text + (" (максимум)" if len(self.shots) >= MAX_SHOTS else "")
+
     @ui.button(label="Продолжить", style=discord.ButtonStyle.primary)
     async def go(self, i, button):
         key = (self.channel.id, self.user.id)
@@ -228,42 +236,58 @@ class ChatWait(ui.View):
         self.started = True
         waiting.add(key)
         self.remove_item(button)
-        await i.response.edit_message(
-            content=(f"Отправьте скриншоты в этот канал (до {CHAT_WAIT // 60} минут, не больше {MAX_SHOTS}). "
-                     f"Бот заберёт их, удалит ваши сообщения и отправит отчёт."), view=self)
+        self.remove_item(self.stop_it)
+        self.add_item(self.send_now)
+        self.add_item(self.stop_it)
+        await i.response.edit_message(content=self.status(), view=self)
         try:
             await self.run(i)
         finally:
             waiting.discard(key)
 
+    @ui.button(label="Отправить отчёт", style=discord.ButtonStyle.success)
+    async def send_now(self, i, button):
+        if not self.shots:
+            return await i.response.send_message(
+                "Скриншотов пока нет: отправьте их в этот канал, затем нажмите кнопку снова.", ephemeral=True)
+        await i.response.defer()
+        self.action = "send"
+        self.event.set()
+
     @ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
     async def stop_it(self, i, button):
-        self.cancel.set()
+        self.action = "cancel"
+        self.event.set()
         self.stop()
         await i.response.edit_message(content="Отменено. Отчёт не отправлен.\n" + self.data["copy"][:1800], view=None)
 
     async def collect(self, i):
+        """Принимает скриншоты, пока игрок не нажмёт «Отправить отчёт» или «Отмена» (или не выйдет время)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + CHAT_WAIT
-        while len(self.shots) < MAX_SHOTS:
-            left = CHAT_GRACE if self.messages else deadline - loop.time()
+        while not self.event.is_set():
+            left = deadline - loop.time()
             if left <= 0:
-                break
-            got = asyncio.ensure_future(bot.wait_for("message", check=self.check))
-            stop = asyncio.ensure_future(self.cancel.wait())
-            done, pending = await asyncio.wait({got, stop}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                return
+            stop = asyncio.ensure_future(self.event.wait())
+            waits = {stop}
+            got = None
+            if len(self.shots) < MAX_SHOTS:
+                got = asyncio.ensure_future(bot.wait_for("message", check=self.check))
+                waits.add(got)
+            done, pending = await asyncio.wait(waits, timeout=left, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
-            if stop in done or got not in done:
-                break
+            if got is None or got not in done:
+                if stop in done or not done:
+                    return
+                continue
             msg = got.result()
             self.messages.append(msg)
             for a in msg.attachments:  # запоминаем сразу: после удаления сообщения ссылка перестаёт работать
                 if is_image(a) and len(self.shots) < MAX_SHOTS:
                     self.shots.append((a.filename, await a.read()))
-            await i.edit_original_response(
-                content=f"Получено скриншотов: {len(self.shots)}. Если есть ещё, отправляйте; иначе через пару секунд "
-                        f"отчёт уйдёт сам.")
+            await i.edit_original_response(content=self.status())
 
     async def run(self, i):
         try:
@@ -271,12 +295,14 @@ class ChatWait(ui.View):
         except discord.HTTPException as ex:
             return await i.edit_original_response(
                 content=f"Не удалось получить скриншоты: {ex.text}\n{self.data['copy']}"[:2000], view=None)
-        if self.cancel.is_set():
+        if self.action == "cancel":
             return
-        if not self.shots:
+        if self.action != "send":  # время вышло, кнопку не нажали
+            self.stop()
             return await i.edit_original_response(
-                content="Скриншоты не пришли, отчёт не отправлен. Подайте заново.\n" + self.data["copy"][:1800],
-                view=None)
+                content="Время вышло, отчёт не отправлен. Ваши сообщения со скриншотами остались в канале. "
+                        "Подайте заново.\n" + self.data["copy"][:1700], view=None)
+        self.stop()
         no_rights = False
         for m in self.messages:  # сообщения со скриншотами убираем из канала
             try:
