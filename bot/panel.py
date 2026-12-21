@@ -579,6 +579,8 @@ class MsgForm(BaseView):
 
     def header(self):
         hint = "\nДля этого сервера выберите канал; роли для {роль} — по желанию, можно несколько." if self.is_control() else ""
+        if self.is_control() and self.roles:
+            hint += "\nРоли: " + " ".join(f"<@&{r}>" for r in self.roles)
         return self.base_header() + hint
 
     def base_header(self):
@@ -612,9 +614,9 @@ class MsgForm(BaseView):
                 default_values=[discord.Object(id=self.channel)] if self.channel else [])
             channel.callback = self.pick_channel
             self.add_item(channel)
-            role = ui.RoleSelect(placeholder="Роли для пинга (необязательно)", row=3, min_values=0, max_values=25,
-                                 default_values=[discord.Object(id=r) for r in self.roles])
-            role.callback = self.pick_role
+            label = f"Роли для пинга: {len(self.roles)}" if self.roles else "Роли для пинга"
+            role = ui.Button(label=label, emoji="🏷️", row=3)
+            role.callback = self.pick_roles
             self.add_item(role)
         button = ui.Button(label="Время и текст", emoji="📝", style=discord.ButtonStyle.primary, row=4)
         button.callback = self.fill
@@ -635,10 +637,20 @@ class MsgForm(BaseView):
         self.render()
         await i.response.edit_message(content=self.header(), view=self)
 
-    async def pick_role(self, i):
-        self.roles = [int(v) for v in i.data["values"]]
-        self.render()
-        await i.response.edit_message(content=self.header(), view=self)
+    async def pick_roles(self, i):
+        guild = bot.get_guild(CONTROL_GUILD_ID)
+
+        async def show_form(i):
+            self.render()
+            await i.response.edit_message(content=self.header(), view=self)
+
+        async def done(i, selected):
+            self.roles = [int(x) for x in selected]
+            await show_form(i)
+
+        picker = MultiPicker([(r.name, r.id) for r in reversed(guild.roles[1:])], self.roles,
+                             "**Роли для пинга** — отметьте и нажмите «Готово»:", done, back=show_form)
+        await i.response.edit_message(content=picker.text(), view=picker)
 
     async def fill(self, i):
         if self.day is None:
