@@ -206,9 +206,11 @@ class Bot(discord.Client):
     async def before_results(self):
         await self.wait_until_ready()
 
-    async def send_text(self, gid, text) -> str:
+    async def send_text(self, gid, item) -> str:
         guild = self.get_guild(int(gid))
-        e = self.cfg["guilds"].get(str(gid), {})
+        # на сервере управления канал и роль хранятся в самом сообщении
+        e = item if int(gid) == CONTROL_GUILD_ID else self.cfg["guilds"].get(str(gid), {})
+        text = item["text"]
         channel = guild and guild.get_channel(e.get("channel", 0))
         if not channel:
             return f"❌ `{gid}`: сервер или канал не настроен"
@@ -233,7 +235,7 @@ class Bot(discord.Client):
                     continue
                 item["last"] = today
                 await self.save()
-                report = [await self.send_text(g, item["text"]) for g in (item["guilds"] or self.active())]
+                report = [await self.send_text(g, item) for g in (item["guilds"] or self.active())]
                 control = await self.fetch_channel(CONTROL_CHANNEL_ID)
                 await control.send(f"Сообщение №{item['id']}:\n" + "\n".join(report))
         except Exception as ex:
@@ -252,7 +254,7 @@ class Bot(discord.Client):
         except Exception as ex:
             print("roster error:", repr(ex))
 
-    @tasks.loop(minutes=10)
+    @tasks.loop(minutes=3)
     async def sync_loop(self):
         if not self.cfg["sync"]["auto"]:
             return

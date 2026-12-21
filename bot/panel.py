@@ -570,9 +570,17 @@ class MsgForm(BaseView):
         self.orig, self.new = item, new
         self.day = item["day"]
         self.server = item["guilds"][0] if item["guilds"] else "all"
+        self.channel, self.role = item.get("channel", 0), item.get("role", 0)
         self.render()
 
+    def is_control(self):
+        return self.server == str(CONTROL_GUILD_ID)
+
     def header(self):
+        hint = "\nДля этого сервера выберите канал; роль для {роль} — по желанию." if self.is_control() else ""
+        return self.base_header() + hint
+
+    def base_header(self):
         if self.new:
             return (f"**Новое сообщение по расписанию**\nВыберите день и сервер, затем нажмите «Время и текст». "
                     f"Часовой пояс: {bot.cfg['tz']}")
@@ -588,12 +596,26 @@ class MsgForm(BaseView):
         day.callback = self.pick_day
         self.add_item(day)
         if self.new:
-            options = [("Все включённые серверы", "all")] + [(g.name, str(g.id)) for g in other_guilds()][:24]
+            options = [("Все включённые серверы", "all")] + [(g.name, str(g.id)) for g in other_guilds()][:23]
+            control = bot.get_guild(CONTROL_GUILD_ID)
+            if control:
+                options.append((control.name, str(control.id)))
             server = ui.Select(placeholder="Сервер", row=1, options=[
                 discord.SelectOption(label=l[:100], value=v, default=v == self.server) for l, v in options])
             server.callback = self.pick_server
             self.add_item(server)
-        button = ui.Button(label="Время и текст", emoji="📝", style=discord.ButtonStyle.primary, row=2)
+        if self.is_control():
+            channel = ui.ChannelSelect(
+                placeholder="Канал", row=2,
+                channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+                default_values=[discord.Object(id=self.channel)] if self.channel else [])
+            channel.callback = self.pick_channel
+            self.add_item(channel)
+            role = ui.RoleSelect(placeholder="Роль для пинга (необязательно)", row=3, min_values=0,
+                                 default_values=[discord.Object(id=self.role)] if self.role else [])
+            role.callback = self.pick_role
+            self.add_item(role)
+        button = ui.Button(label="Время и текст", emoji="📝", style=discord.ButtonStyle.primary, row=4)
         button.callback = self.fill
         self.add_item(button)
 
@@ -607,9 +629,22 @@ class MsgForm(BaseView):
         self.render()
         await i.response.edit_message(content=self.header(), view=self)
 
+    async def pick_channel(self, i):
+        self.channel = int(i.data["values"][0])
+        self.render()
+        await i.response.edit_message(content=self.header(), view=self)
+
+    async def pick_role(self, i):
+        values = i.data["values"]
+        self.role = int(values[0]) if values else 0
+        self.render()
+        await i.response.edit_message(content=self.header(), view=self)
+
     async def fill(self, i):
         if self.day is None:
             return await i.response.send_message("Сначала выберите день недели.", ephemeral=True)
+        if self.is_control() and not self.channel:
+            return await i.response.send_message("Сначала выберите канал.", ephemeral=True)
         await i.response.send_modal(MsgModal(self))
 
 
@@ -630,7 +665,7 @@ class MsgModal(BaseModal, title="Сообщение по расписанию"):
         t = parse_time(self.time.value.strip())
         if not t:
             return await i.response.send_message("Время нужно в формате ЧЧ:ММ, например 18:30.", ephemeral=True)
-        if f.server != "all" and not find_guild(f.server):
+        if f.server != "all" and not f.is_control() and not find_guild(f.server):
             return await i.response.send_message("Выберите сервер из списка.", ephemeral=True)
         await i.response.defer()
         if f.new:
@@ -641,6 +676,8 @@ class MsgModal(BaseModal, title="Сообщение по расписанию"):
         else:
             item = f.orig
             item.update(day=f.day, time=t, text=self.text.value, last="")
+        if f.is_control():
+            item.update(channel=f.channel, role=f.role)
         await bot.save()
         await finish(i)
         await say(i, f"Сообщение №{item['id']}: {DAYS[item['day']]} {item['time']} ({bot.cfg['tz']}), "
@@ -654,7 +691,8 @@ async def newmsg_start(i):
 
 async def list_msgs(i):
     rows = [f"**№{m['id']}** {DAYS[m['day']]} {m['time']} → "
-            f"{'все' if not m['guilds'] else bot.get_guild(int(m['guilds'][0])) or 'сервер'}: {m['text'][:60]}"
+            f"{'все' if not m['guilds'] else bot.get_guild(int(m['guilds'][0])) or 'сервер'}"
+            f"{' <#%s>' % m['channel'] if m.get('channel') else ''}: {m['text'][:60]}"
             for m in bot.cfg["scheduled"]]
     await i.response.send_message(("\n".join(rows) or "Сообщений нет.")[:2000], allowed_mentions=NO_PING)
 
@@ -696,13 +734,13 @@ async def sendmsgs_start(i):
 
     async def picked(i, value):
         items = [m for m in bot.cfg["scheduled"] if value == "all" or str(m["id"]) == value]
-        pairs = [(g, m["text"]) for m in items for g in (m["guilds"] or bot.active())]
+        pairs = [(g, m) for m in items for g in (m["guilds"] or bot.active())]
         if not pairs:
             return await i.response.edit_message(content="Нет сообщений для отправки.", view=None)
         names = [f"№{m['id']}" for m in items]
 
         async def work():
-            return [await bot.send_text(g, t) for g, t in pairs]
+            return [await bot.send_text(g, m) for g, m in pairs]
 
         await i.response.edit_message(
             content=f"Отправить сейчас сообщения {', '.join(names)}: всего отправок **{len(pairs)}** "
@@ -1208,7 +1246,8 @@ def sync_text():
     with_roles = sum(1 for per in s["rules"].values() if any(per.values()))
     return ("**Роли кураторов из таблицы**\n"
             f"Таблица: {'✅ ссылка задана' if sheetsync.url() else '❌ не задана переменная SHEET_CSV_URL'}\n"
-            f"Автосинхронизация: {'🟢 включена, каждые 10 минут' if s['auto'] else '🔴 выключена'}\n"
+            f"Автосинхронизация: {'🟢 включена, каждые 3 минуты' if s['auto'] else '🔴 выключена'}\n"
+            f"Кик убранных из таблицы: {'🟢 включён' if s.get('kick', True) else '🔴 выключен'}\n"
             f"Тегов с ролями: {with_roles} из {len(s['tags'])}\n"
             f"Людей с ролями, выданными ботом: {len(s['granted'])}\n\n"
             "Порядок: роли по тегам → «Предпросмотр и применение» → включить автосинхронизацию.")
@@ -1250,6 +1289,8 @@ class SyncMenu(BaseView):
         on = bot.cfg["sync"]["auto"]
         self.b_auto.label = "Выключить автосинхронизацию" if on else "Включить автосинхронизацию"
         self.b_auto.emoji = "🔴" if on else "🟢"
+        kick = bot.cfg["sync"].get("kick", True)
+        self.b_kick.label = "Выключить кик" if kick else "Включить кик"
 
     @ui.button(label="Роли по тегам", emoji="🏷️", row=0)
     async def b_tags(self, i, button):
@@ -1263,7 +1304,7 @@ class SyncMenu(BaseView):
         except Exception as ex:
             return await i.edit_original_response(content=f"{sync_text()}\n\n❌ {ex}", view=SyncMenu())
         lines = sheetsync.describe(plan)
-        head = "**Предпросмотр** — что изменится:" if plan["actions"] else "**Предпросмотр** — менять ничего не нужно."
+        head = "**Предпросмотр** — что изменится:" if plan["actions"] or plan["leaving"] else "**Предпросмотр** — менять ничего не нужно."
         text = head + ("\n" + "\n".join(lines) if lines else "")
         if len(text) > 1950:
             text = text[:1950] + "\n… (список длиннее, остальное применится так же)"
@@ -1292,19 +1333,38 @@ class SyncMenu(BaseView):
         await bot.save()
         await i.edit_original_response(content=sync_text(), view=SyncMenu())
 
+    @ui.button(label="Выключить кик", emoji="👢", row=2)
+    async def b_kick(self, i, button):
+        await i.response.defer()
+        s = bot.cfg["sync"]
+        s["kick"] = not s.get("kick", True)
+        s["missing"] = {}
+        await bot.save()
+        await i.edit_original_response(content=sync_text(), view=SyncMenu())
+
 
 
 class ApplyPlan(BaseView):
     def __init__(self, plan):
         super().__init__(timeout=900)
         self.plan = plan
-        self.go.disabled = not plan["actions"]
+        self.go.disabled = not (plan["actions"] or plan["leaving"])
+        if plan["leaving"]:
+            self.go.label = f"Применить и кикнуть: {len(plan['leaving'])}"
+            self.go.style = discord.ButtonStyle.danger
 
     @ui.button(label="Применить", emoji="✅", style=discord.ButtonStyle.success)
     async def go(self, i, button):
         self.stop()
         await i.response.edit_message(content="Выдаю и снимаю роли…", view=None)
-        report = await sheetsync.execute(self.plan)
+        kicks = []
+        if self.plan["leaving"]:  # таблицу могли поправить после предпросмотра
+            try:
+                still = (await sheetsync.compute())["leaving"]
+            except Exception as ex:
+                return await i.edit_original_response(content=f"❌ {ex}")
+            kicks = [u for u in self.plan["leaving"] if u in still]
+        report = await sheetsync.execute(self.plan, kicks)
         await sheetsync.post(["**Роли из таблицы**"] + report + self.plan["problems"])
         await finish(i)
 

@@ -4,6 +4,11 @@
 колонок «Фракция» и «Должность» бот выдаёт и снимает роли на всех серверах: для каждого
 тега на каждом сервере задана своя роль (настраивается в панели). Бот снимает только
 те роли, которые есть в правилах, и трогает только людей из таблицы и тех, кому выдавал роли сам.
+
+Кик: если человек, у которого в таблице были фракция или должность, пропал из неё или обе
+ячейки очистили, бот кикает его со всех серверов. Защита от случайных правок: автосинхронизация
+кикает только со второй проверки подряд, а если пропало больше MAX_KICKS человек, ждёт
+подтверждения кнопкой в панели.
 """
 import asyncio
 import csv
@@ -18,6 +23,8 @@ bot = None
 CONTROL_GUILD_ID = CONTROL_CHANNEL_ID = 0
 lock = asyncio.Lock()
 last = {"sig": ""}
+MAX_KICKS = 5  # больше за раз автосинхронизация не кикает без подтверждения
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
 SEED_FACTIONS = ["Ballas", "Vagos", "Families", "Bloods", "MG-13", "Family", "Capture", "Other"]
 SEED_POSITIONS = ["Chief", "Secretary"]
@@ -28,7 +35,9 @@ def default():
     tags.update({"p:" + n.lower(): "Должность · " + n for n in SEED_POSITIONS})
     # rules: тег -> {id сервера: [id ролей]}; ids: discord-ник -> id пользователя;
     # granted: id пользователя -> {id сервера: [id ролей, выданных ботом]}
-    return {"auto": False, "tags": tags, "rules": {}, "ids": {}, "granted": {}, "runs": 0}
+    return {"auto": False, "tags": tags, "rules": {}, "ids": {}, "granted": {}, "runs": 0,
+            # kick: кикать убранных; members: id -> кто числится в таблице; missing: id -> проверок подряд без него
+            "kick": True, "members": {}, "missing": {}}
 
 
 def setup(client, guild_id, channel_id):
@@ -84,7 +93,10 @@ async def fetch_rows():
         raise RuntimeError(f"Не удалось скачать таблицу: {ex}") from ex
     if text.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
         raise RuntimeError("Вместо таблицы пришла веб-страница: лист не опубликован или ссылка неверная.")
-    return parse(text)
+    rows = parse(text)
+    if not rows:  # «forbidden», пустой лист и т.п. не должны снимать роли и кикать всех
+        raise RuntimeError("В таблице нет ни одной строки с Discord-ником: проверьте ссылку, токен и лист.")
+    return rows
 
 
 def collect(rows):
@@ -141,14 +153,23 @@ def record(uid, gid, roles):
 async def compute(full=False):
     """Строит план. full=True: сверяется с реальными ролями на серверах, а не только с записью бота."""
     s = bot.cfg["sync"]
-    want, nicks = collect(await fetch_rows())
+    rows = await fetch_rows()
+    want, nicks = collect(rows)
     ids_before = len(s["ids"])
+    members = s.setdefault("members", {})
+    members_before = dict(members)
+    tagged = {r["discord"] for r in rows if r["factions"] or r["positions"]}
+    unknown = set()  # игровые ники из строк с ролями, чей Discord не найден
     problems, names, target = [], {}, {}
     for name in want:
         uid = await resolve(name)
         if uid is None:
             problems.append(f"❓ @{name} ({nicks[name]}): не найден ни на одном сервере")
+            if name in tagged:
+                unknown.add(nicks[name].lower())
             continue
+        if name in tagged:
+            members[str(uid)] = {"name": name, "nick": nicks[name]}
         names[uid] = f"**{nicks[name]}** (@{name})"
         for gid, roles in want[name].items():
             target.setdefault(uid, {}).setdefault(gid, set()).update(roles)
@@ -188,15 +209,32 @@ async def compute(full=False):
                     actions.append({"uid": uid, "gid": gid, "add": set(), "rem": set(), "gone": True})
             elif add or rem:
                 actions.append({"uid": uid, "gid": gid, "add": add, "rem": rem, "gone": False})
-    if len(s["ids"]) != ids_before:
+    # кто числился в таблице с ролями, а теперь пропал или остался без них
+    present = {s["ids"].get(name) for name in tagged}
+    leaving = []
+    for key, info in list(members.items()):
+        uid = int(key)
+        if uid in present:
+            continue
+        if not s.get("kick", True) or uid in ADMIN_IDS:
+            members.pop(key)
+        elif not tagged:
+            problems.append("⚠️ Во всей таблице нет ни фракций, ни должностей: никого не кикаю")
+            break
+        elif info["nick"].lower() in unknown:
+            problems.append(f"⚠️ **{info['nick']}**: Discord в таблице изменён и не найден, не кикаю. Проверьте ник")
+        else:
+            leaving.append(uid)
+            names[uid] = f"**{info['nick']}** (@{info['name']})"
+    if len(s["ids"]) != ids_before or members != members_before:
         await bot.save()
     for uid in {a["uid"] for a in actions}:
         names.setdefault(uid, f"<@{uid}>")
-    return {"actions": actions, "problems": problems, "names": names}
+    return {"actions": actions, "problems": problems, "names": names, "leaving": leaving}
 
 
 def describe(plan):
-    lines = []
+    lines = [f"• 👢 {plan['names'][uid]}: **кик со всех серверов**" for uid in plan["leaving"]]
     for a in plan["actions"]:
         guild = bot.get_guild(a["gid"])
         who = plan["names"].get(a["uid"], f"<@{a['uid']}>")
@@ -212,8 +250,37 @@ def describe(plan):
     return lines + plan["problems"]
 
 
-async def execute(plan):
-    """Применяет план. Возвращает строки отчёта."""
+async def kick(uid, who):
+    """Кикает со всех серверов бота. Если где-то не вышло, человек остаётся в учёте для повтора."""
+    s = bot.cfg["sync"]
+    done, failed = [], []
+    for guild in bot.guilds:
+        try:
+            member = await guild.fetch_member(uid)
+            if member.bot or uid == guild.owner_id:
+                done.append(f"⚠️ {who} — {guild.name}: владельца сервера или бота кикнуть нельзя")
+                continue
+            await member.kick(reason="Убран из таблицы кураторов")
+        except discord.NotFound:
+            record(uid, guild.id, [])
+            continue
+        except discord.Forbidden:
+            failed.append(f"❌ {who} — {guild.name}: не могу кикнуть (нужно право «Выгонять участников», "
+                          f"роль бота должна быть выше роли человека)")
+        except discord.HTTPException as ex:
+            failed.append(f"❌ {who} — {guild.name}: {ex.text}")
+        else:
+            record(uid, guild.id, [])
+            done.append(f"👢 {who} — {guild.name}: кикнут")
+        await asyncio.sleep(0.4)
+    if not failed:
+        s["members"].pop(str(uid), None)
+        s["missing"].pop(str(uid), None)
+    return done + failed
+
+
+async def execute(plan, kicks=()):
+    """Применяет план и кикает перечисленных. Возвращает строки отчёта."""
     async with lock:
         report = []
         for a in plan["actions"]:
@@ -251,6 +318,8 @@ async def execute(plan):
             parts = [f"+{r.name}" for r in add] + [f"−{r.name}" for r in rem]
             report.append(f"✅ {who} — {guild.name}: {', '.join(parts) or 'без изменений'}")
             await asyncio.sleep(0.4)
+        for uid in kicks:
+            report += await kick(uid, plan["names"].get(uid, f"<@{uid}>"))
         await bot.save()
         return report
 
@@ -269,16 +338,30 @@ async def post(lines):
 
 
 async def tick():
-    """Автосинхронизация: каждый раз по записи бота, раз в час — полная сверка с серверами."""
+    """Автосинхронизация: каждые 3 минуты по записи бота, раз в час — полная сверка с серверами."""
     s = bot.cfg["sync"]
-    full = s["runs"] % 6 == 0
+    full = s["runs"] % 20 == 0
     s["runs"] += 1
     try:
         plan = await compute(full)
     except RuntimeError as ex:
         lines = [f"❌ Роли из таблицы: {ex}"]
     else:
-        lines = (await execute(plan) if plan["actions"] else []) + plan["problems"]
+        before = s.setdefault("missing", {})
+        missing = {str(u): before.get(str(u), 0) + 1 for u in plan["leaving"]}
+        s["missing"] = missing
+        due, notes = [], []
+        if len(plan["leaving"]) > MAX_KICKS:
+            notes = [f"🛑 Из таблицы пропали сразу {len(plan['leaving'])} чел., никого не кикаю. Если это не ошибка: "
+                     f"«Роли из таблицы» → «Предпросмотр и применение»."]
+        else:
+            due = [u for u in plan["leaving"] if missing[str(u)] >= 2]
+            notes = [f"⏳ {plan['names'][u]}: нет в таблице, кикну при следующей проверке"
+                     for u in plan["leaving"] if u not in due]
+        report = await execute(plan, due) if plan["actions"] or due else []
+        if missing != before and not (plan["actions"] or due):
+            await bot.save()
+        lines = report + notes + plan["problems"]
     sig = "\n".join(lines)
     if lines and sig != last["sig"]:
         await post(["**Роли из таблицы**"] + lines)
