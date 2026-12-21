@@ -214,7 +214,8 @@ class Bot(discord.Client):
         channel = guild and guild.get_channel(e.get("channel", 0))
         if not channel:
             return f"❌ `{gid}`: сервер или канал не настроен"
-        mention = f"<@&{e['role']}>" if e.get("role") else ""
+        roles = e.get("roles") or ([e["role"]] if e.get("role") else [])
+        mention = " ".join(f"<@&{r}>" for r in roles)
         try:
             await channel.send(text.replace("{роль}", mention).strip()[:2000],
                                allowed_mentions=discord.AllowedMentions(roles=True, everyone=False))

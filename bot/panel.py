@@ -570,14 +570,15 @@ class MsgForm(BaseView):
         self.orig, self.new = item, new
         self.day = item["day"]
         self.server = item["guilds"][0] if item["guilds"] else "all"
-        self.channel, self.role = item.get("channel", 0), item.get("role", 0)
+        self.channel = item.get("channel", 0)
+        self.roles = item.get("roles") or ([item["role"]] if item.get("role") else [])
         self.render()
 
     def is_control(self):
         return self.server == str(CONTROL_GUILD_ID)
 
     def header(self):
-        hint = "\nДля этого сервера выберите канал; роль для {роль} — по желанию." if self.is_control() else ""
+        hint = "\nДля этого сервера выберите канал; роли для {роль} — по желанию, можно несколько." if self.is_control() else ""
         return self.base_header() + hint
 
     def base_header(self):
@@ -611,8 +612,8 @@ class MsgForm(BaseView):
                 default_values=[discord.Object(id=self.channel)] if self.channel else [])
             channel.callback = self.pick_channel
             self.add_item(channel)
-            role = ui.RoleSelect(placeholder="Роль для пинга (необязательно)", row=3, min_values=0,
-                                 default_values=[discord.Object(id=self.role)] if self.role else [])
+            role = ui.RoleSelect(placeholder="Роли для пинга (необязательно)", row=3, min_values=0, max_values=25,
+                                 default_values=[discord.Object(id=r) for r in self.roles])
             role.callback = self.pick_role
             self.add_item(role)
         button = ui.Button(label="Время и текст", emoji="📝", style=discord.ButtonStyle.primary, row=4)
@@ -635,8 +636,7 @@ class MsgForm(BaseView):
         await i.response.edit_message(content=self.header(), view=self)
 
     async def pick_role(self, i):
-        values = i.data["values"]
-        self.role = int(values[0]) if values else 0
+        self.roles = [int(v) for v in i.data["values"]]
         self.render()
         await i.response.edit_message(content=self.header(), view=self)
 
@@ -677,7 +677,8 @@ class MsgModal(BaseModal, title="Сообщение по расписанию"):
             item = f.orig
             item.update(day=f.day, time=t, text=self.text.value, last="")
         if f.is_control():
-            item.update(channel=f.channel, role=f.role)
+            item.update(channel=f.channel, roles=f.roles)
+            item.pop("role", None)
         await bot.save()
         await finish(i)
         await say(i, f"Сообщение №{item['id']}: {DAYS[item['day']]} {item['time']} ({bot.cfg['tz']}), "
