@@ -1530,6 +1530,7 @@ def newbies_text():
             f"Сервер: {g.name if g else '❌ не выбран'}\n"
             f"Ветка: {'<#%s>' % n['thread'] if n['thread'] else '❌ не выбрана'}\n"
             f"Показывать зашедших за: {n['days']} дн.\n"
+            f"Отмечать роли: {' '.join('<@&%s>' % r for r in n['roles']) or '—'}\n"
             f"Отправка: {DAYS[n['weekday']]} в {n['time']} ({bot.cfg['tz']}), "
             f"{'🟢 включена' if n['auto'] else '🔴 выключена'}\n\n"
             "Под списком в ветке есть меню: отметьте, кого кикнуть (причина «"
@@ -1625,6 +1626,21 @@ class NewbiesMenu(BaseView):
     @ui.button(label="Время и период", emoji="⏰", row=1)
     async def b_time(self, i, button):
         await i.response.send_modal(NewbiesModal())
+
+    @ui.button(label="Роли для отметки", emoji="🏷️", row=2)
+    async def b_roles(self, i, button):
+        control = bot.get_guild(CONTROL_GUILD_ID)
+
+        async def done(i, selected):
+            await i.response.defer()
+            newbies.cfg()["roles"] = [int(x) for x in selected]
+            await bot.save()
+            await redraw_newbies(i)
+
+        picker = MultiPicker([(r.name, r.id) for r in reversed(control.roles[1:])], newbies.cfg()["roles"],
+                             "**Новички** — какие роли отмечать в сообщении со списком (отметьте и нажмите «Готово»):",
+                             done, back=show_newbies)
+        await i.response.edit_message(content=picker.text(), view=picker)
 
     @ui.button(label="Включить отправку", emoji="🟢", row=2)
     async def b_auto(self, i, button):

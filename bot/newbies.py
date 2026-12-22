@@ -24,7 +24,7 @@ PER_MESSAGE = 25  # столько пунктов помещается в одн
 
 
 def default():
-    return {"guild": 0, "thread": 0, "days": 7, "weekday": 0, "time": "12:00", "auto": False, "last": ""}
+    return {"guild": 0, "thread": 0, "days": 7, "weekday": 0, "time": "12:00", "auto": False, "last": "", "roles": []}
 
 
 def setup(client, guild_id, channel_id):
@@ -125,26 +125,36 @@ async def send():
         members = await newcomers(guild, n["days"])
     except RuntimeError as ex:
         return False, str(ex)
+    control = bot.get_guild(CONTROL_GUILD_ID)
+    roles = [r for r in (control.get_role(x) for x in n["roles"]) if r] if control else []
+    ping = " ".join(r.mention for r in roles)
+    allow = discord.AllowedMentions(roles=True, users=False, everyone=False)
+    warn = ""
+    perms = thread.permissions_for(control.me) if control else None
+    silent = [r.name for r in roles if not (r.mentionable or (perms and perms.mention_everyone))]
+    if silent:
+        warn = f" (⚠️ без уведомления, нет права упоминать: {', '.join(silent)})"
     now = discord.utils.utcnow()
     local = datetime.now(ZoneInfo(bot.cfg["tz"])).strftime("%d.%m.%Y %H:%M")
     title = f"{guild.name}: новички за {n['days']} дн. — {len(members)}"
     try:
         if not members:
-            await thread.send(embed=discord.Embed(title=title, description="Новичков нет.",
-                                                  colour=discord.Colour.blurple()).set_footer(text=local))
-            return True, f"{guild.name}: новичков нет"
+            await thread.send(ping or None, allowed_mentions=allow, embed=discord.Embed(
+                title=title, description="Новичков нет.", colour=discord.Colour.blurple()).set_footer(text=local))
+            return True, f"{guild.name}: новичков нет{warn}"
         parts = chunks(members, now)
         for k, part in enumerate(parts, 1):
             embed = discord.Embed(title=title + (f" (часть {k} из {len(parts)})" if len(parts) > 1 else ""),
                                   description="\n\n".join(text for _, text in part),
                                   colour=discord.Colour.blurple())
             embed.set_footer(text=f"{local} · отметьте в меню тех, кого нужно кикнуть: «{REASON}»")
-            await thread.send(embed=embed, view=NewbieView([option(m, now) for m, _ in part]),
-                              allowed_mentions=NO_PING)
+            # роли отмечаем только в первом сообщении, чтобы не пинговать по нескольку раз
+            await thread.send(ping if k == 1 and ping else None, embed=embed,
+                              view=NewbieView([option(m, now) for m, _ in part]), allowed_mentions=allow)
             await asyncio.sleep(0.5)
     except discord.HTTPException as ex:
         return False, f"не удалось отправить в ветку: {ex.text}"
-    return True, f"{guild.name}: {len(members)} чел."
+    return True, f"{guild.name}: {len(members)} чел.{warn}"
 
 
 async def tick():
