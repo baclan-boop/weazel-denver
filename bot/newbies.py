@@ -2,7 +2,7 @@
 
 Бот присылает его в ветку сервера управления по расписанию или кнопкой: ник на сервере, сколько
 человек на сервере, его роли. Под каждым списком есть меню: любой, кто видит ветку, отмечает тех, кого нужно
-кикнуть, подтверждает, бот кикает с причиной REASON и присылает в ту же ветку отчёт (ID и тег каждого).
+кикнуть, подтверждает, бот кикает с причиной REASON, удаляет сообщение со списком и присылает в ту же ветку отчёт (ID и тег каждого).
 
 Нужен Server Members Intent (Discord Developer Portal → Bot → Privileged Gateway Intents) и право
 «Выгонять участников» на проверяемом сервере (роль бота выше ролей новичков).
@@ -24,7 +24,7 @@ PER_MESSAGE = 25  # столько пунктов помещается в одн
 
 
 def default():
-    return {"guild": 0, "thread": 0, "days": 7, "weekday": 0, "time": "12:00", "auto": False, "last": "", "roles": []}
+    return {"guild": 0, "thread": 0, "days": 7, "weekday": 0, "time": "12:00", "auto": False, "last": "", "roles": [], "messages": []}
 
 
 def setup(client, guild_id, channel_id):
@@ -143,15 +143,19 @@ async def send():
                 title=title, description="Новичков нет.", colour=discord.Colour.blurple()).set_footer(text=local))
             return True, f"{guild.name}: новичков нет{warn}"
         parts = chunks(members, now)
+        posted = []
         for k, part in enumerate(parts, 1):
             embed = discord.Embed(title=title + (f" (часть {k} из {len(parts)})" if len(parts) > 1 else ""),
                                   description="\n\n".join(text for _, text in part),
                                   colour=discord.Colour.blurple())
             embed.set_footer(text=f"{local} · отметьте в меню тех, кого нужно кикнуть: «{REASON}»")
             # роли отмечаем только в первом сообщении, чтобы не пинговать по нескольку раз
-            await thread.send(ping if k == 1 and ping else None, embed=embed,
-                              view=NewbieView([option(m, now) for m, _ in part]), allowed_mentions=allow)
+            msg = await thread.send(ping if k == 1 and ping else None, embed=embed,
+                                    view=NewbieView([option(m, now) for m, _ in part]), allowed_mentions=allow)
+            posted.append(msg.id)
+            n["messages"] = posted  # нужны, чтобы удалить весь список целиком после кика
             await asyncio.sleep(0.5)
+        await bot.save()
     except discord.HTTPException as ex:
         return False, f"не удалось отправить в ветку: {ex.text}"
     return True, f"{guild.name}: {len(members)} чел.{warn}"
@@ -236,18 +240,6 @@ def report_lines(guild, by, done, failed, gone):
     return lines
 
 
-async def drop_options(message, removed):
-    """Убирает кикнутых из меню под списком; когда никого не осталось, снимает меню."""
-    left = [o for o in message.components[0].children[0].options if o.value not in removed]
-    if left:
-        await message.edit(view=NewbieView(left))
-        return
-    kw = {}
-    if message.embeds:
-        kw["embed"] = message.embeds[0].set_footer(text="✅ Все из этого списка обработаны")
-    await message.edit(view=None, **kw)
-
-
 class ConfirmKick(ui.View):
     def __init__(self, guild, uids, names, message):
         super().__init__(timeout=300)
@@ -258,11 +250,19 @@ class ConfirmKick(ui.View):
         await i.response.edit_message(content="⏳ Кикаю…", view=None)
         done, failed, gone = await kick_many(self.guild, self.uids)
         await say_long(self.message.channel, report_lines(self.guild, i.user, done, failed, gone))
-        removed = {f"{self.guild.id}:{x[0]}" for x in done} | {f"{self.guild.id}:{u}" for u in gone}
-        try:
-            await drop_options(self.message, removed)
-        except discord.HTTPException as ex:
-            print("newbies: не обновил меню:", repr(ex))
+        # список с меню больше не нужен: итог остаётся в отчёте. Удаляем все части этого списка
+        sent = cfg()["messages"]
+        ids = set(sent) if self.message.id in sent else set()
+        for mid in ids | {self.message.id}:
+            try:
+                await self.message.channel.get_partial_message(mid).delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as ex:
+                print("newbies: не удалил список:", repr(ex))
+        if ids:
+            cfg()["messages"] = []
+            await bot.save()
         await i.edit_original_response(content=f"Готово: кикнуто {len(done)}, не удалось {len(failed)}. "
                                                "Отчёт в ветке.")
 
