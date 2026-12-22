@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 import panel
+import newbies
 import roster
 import sheetsync
 
@@ -36,6 +37,7 @@ DEFAULTS = {
     "polls": {},   # id сообщения -> {guild, channel, due}; ждут результата
     "panel": 0,    # id сообщения с панелью управления в канале управления
     "sync": sheetsync.default(),  # роли кураторов из таблицы: теги, правила по серверам, учёт выданного
+    "newbies": newbies.default(),  # список новичков одного сервера и кик по выбору
     "roster": roster.default(),  # сообщение «Состав»: оформление, разделы и привязанные роли
 }
 
@@ -78,6 +80,7 @@ class Bot(discord.Client):
             await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 10000))).start()
         await self.load()
         self.add_view(panel.PanelView())  # кнопки панели работают и после перезапуска
+        self.add_view(newbies.NewbieView())  # меню под списками новичков тоже
         await self.tree.sync(guild=CONTROL)  # остаётся одна команда /панель, остальные удаляются
         try:
             await panel.ensure_panel()
@@ -88,6 +91,7 @@ class Bot(discord.Client):
         self.broadcasts.start()
         self.roster_loop.start()
         self.sync_loop.start()
+        self.newbies_loop.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -263,6 +267,17 @@ class Bot(discord.Client):
             await sheetsync.tick()
         except Exception as ex:
             print("sync error:", repr(ex))
+
+    @tasks.loop(seconds=30)
+    async def newbies_loop(self):
+        try:
+            await newbies.tick()
+        except Exception as ex:
+            print("newbies error:", repr(ex))
+
+    @newbies_loop.before_loop
+    async def before_newbies(self):
+        await self.wait_until_ready()
 
     @sync_loop.before_loop
     async def before_sync(self):

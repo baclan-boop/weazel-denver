@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import discord
 from discord import ui
 
+import newbies
 import roster
 import sheetsync
 import treasury
@@ -27,6 +28,7 @@ PANEL_TEXT = (
     "**Сообщения по расписанию:** новое · список · изменить · удалить · отправить\n"
     "**Казна:** настройки · панель · текст\n"
     "**Состав:** оформление · разделы · роли · канал\n"
+    "**Новички:** сервер · ветка · расписание · отправить · кик по выбору\n"
     "**Роли кураторов:** теги из таблицы · роли по серверам · предпросмотр · автосинхронизация"
 )
 
@@ -37,6 +39,7 @@ def setup(client, guild_id, channel_id, access):
     treasury.setup(client)
     roster.setup(client, guild_id)
     sheetsync.setup(client, guild_id, channel_id)
+    newbies.setup(client, guild_id, channel_id)
 
 
 # ---------- общие мелочи ----------
@@ -1513,6 +1516,130 @@ class PanelView(BaseView):
     @ui.button(label="Роли из таблицы", emoji="🔗", style=discord.ButtonStyle.primary, custom_id="pn:sync", row=4)
     async def b_sync(self, i, b):
         await sync_start(i)
+
+    @ui.button(label="Новички", emoji="🆕", style=discord.ButtonStyle.primary, custom_id="pn:newbies", row=4)
+    async def b_newbies(self, i, b):
+        await newbies_start(i)
+
+
+# ---------- новички ----------
+def newbies_text():
+    n = newbies.cfg()
+    g = bot.get_guild(n["guild"]) if n["guild"] != CONTROL_GUILD_ID else None
+    return ("**Новички**\n"
+            f"Сервер: {g.name if g else '❌ не выбран'}\n"
+            f"Ветка: {'<#%s>' % n['thread'] if n['thread'] else '❌ не выбрана'}\n"
+            f"Показывать зашедших за: {n['days']} дн.\n"
+            f"Отправка: {DAYS[n['weekday']]} в {n['time']} ({bot.cfg['tz']}), "
+            f"{'🟢 включена' if n['auto'] else '🔴 выключена'}\n\n"
+            "Под списком в ветке есть меню: отметьте, кого кикнуть (причина «"
+            f"{newbies.REASON}»), подтвердите, и бот пришлёт в ветку отчёт: сколько кикнуто, ID и тег каждого.")
+
+
+async def newbies_start(i):
+    await i.response.send_message(newbies_text(), view=NewbiesMenu(), ephemeral=True)
+
+
+async def show_newbies(i):
+    await i.response.edit_message(content=newbies_text(), view=NewbiesMenu())
+
+
+async def redraw_newbies(i):
+    await i.edit_original_response(content=newbies_text(), view=NewbiesMenu())
+
+
+class NewbiesModal(BaseModal, title="Время и период"):
+    def __init__(self):
+        super().__init__()
+        n = newbies.cfg()
+        self.t = ui.TextInput(label="Время отправки (ЧЧ:ММ)", default=n["time"], max_length=5)
+        self.d = ui.TextInput(label="За сколько дней показывать (1–30)", default=str(n["days"]), max_length=2)
+        self.add_item(self.t)
+        self.add_item(self.d)
+
+    async def on_submit(self, i):
+        time, days = parse_time(self.t.value.strip()), self.d.value.strip()
+        if not time:
+            return await i.response.send_message("Неверное время, нужно ЧЧ:ММ.", ephemeral=True)
+        if not (days.isdigit() and 1 <= int(days) <= 30):
+            return await i.response.send_message("Дни — число от 1 до 30.", ephemeral=True)
+        await i.response.defer()
+        newbies.cfg().update(time=time, days=int(days))
+        await bot.save()
+        await redraw_newbies(i)
+
+
+class NewbiesMenu(BaseView):
+    def __init__(self):
+        super().__init__(timeout=900)
+        n = newbies.cfg()
+        select = ui.Select(placeholder="День недели отправки", row=0, options=[
+            discord.SelectOption(label=d.capitalize(), value=str(k), default=k == n["weekday"])
+            for k, d in enumerate(DAYS)])
+        select.callback = self.day
+        self.add_item(select)
+        self.b_auto.label = "Выключить отправку" if n["auto"] else "Включить отправку"
+        self.b_auto.emoji = "🔴" if n["auto"] else "🟢"
+
+    async def day(self, i):
+        await i.response.defer()
+        newbies.cfg()["weekday"] = int(i.data["values"][0])
+        await bot.save()
+        await redraw_newbies(i)
+
+    @ui.button(label="Сервер", emoji="🖥️", row=1)
+    async def b_guild(self, i, button):
+        async def picked(i, value):
+            if not find_guild(value):
+                return await i.response.edit_message(content="Бота нет на этом сервере.", view=NewbiesMenu())
+            await i.response.defer()
+            newbies.cfg()["guild"] = int(value)
+            await bot.save()
+            await redraw_newbies(i)
+
+        picker = Picker(guild_items(), picked, "**Новички** — выберите сервер, где проверять новичков:",
+                        back=show_newbies)
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Ветка", emoji="🧵", row=1)
+    async def b_thread(self, i, button):
+        async def picked(i, value):
+            try:
+                thread = await bot.fetch_channel(int(value))
+            except (ValueError, discord.HTTPException):
+                thread = None
+            if not isinstance(thread, discord.Thread) or thread.guild.id != CONTROL_GUILD_ID:
+                return await i.response.edit_message(
+                    content="Ветка не найдена на этом сервере или у бота нет доступа.", view=NewbiesMenu())
+            await i.response.defer()
+            newbies.cfg()["thread"] = thread.id
+            await bot.save()
+            await redraw_newbies(i)
+
+        control = bot.get_guild(CONTROL_GUILD_ID)
+        items = [(f"{t.parent.name if t.parent else '?'} / {t.name}", t.id) for t in control.threads]
+        picker = Picker(items, picked, "**Новички** — ветка 6-го сервера для списков (или введите ID через поиск):",
+                        back=show_newbies, allow_raw=True)
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Время и период", emoji="⏰", row=1)
+    async def b_time(self, i, button):
+        await i.response.send_modal(NewbiesModal())
+
+    @ui.button(label="Включить отправку", emoji="🟢", row=2)
+    async def b_auto(self, i, button):
+        await i.response.defer()
+        n = newbies.cfg()
+        n["auto"] = not n["auto"]
+        await bot.save()
+        await redraw_newbies(i)
+
+    @ui.button(label="Отправить сейчас", emoji="📤", style=discord.ButtonStyle.primary, row=2)
+    async def b_now(self, i, button):
+        await i.response.defer()
+        ok, text = await newbies.send()
+        await say(i, f"✅ Новички: отправлено в <#{newbies.cfg()['thread']}> ({text})" if ok
+                  else f"❌ Новички: {text}")
 
 
 async def ensure_panel(fresh=False):
