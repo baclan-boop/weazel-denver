@@ -28,7 +28,7 @@ PANEL_TEXT = (
     "**Сообщения по расписанию:** новое · список · изменить · удалить · отправить\n"
     "**Казна:** настройки · панель · текст\n"
     "**Состав:** оформление · разделы · роли · канал\n"
-    "**Новички:** сервер · ветка · расписание · отправить · кик по выбору\n"
+    "**Новички:** серверы (ветка, роли) · расписание · отправить · кик по выбору\n"
     "**Роли кураторов:** теги из таблицы · роли по серверам · предпросмотр · автосинхронизация"
 )
 
@@ -1525,16 +1525,29 @@ class PanelView(BaseView):
 # ---------- новички ----------
 def newbies_text():
     n = newbies.cfg()
-    g = bot.get_guild(n["guild"]) if n["guild"] != CONTROL_GUILD_ID else None
-    return ("**Новички**\n"
-            f"Сервер: {g.name if g else '❌ не выбран'}\n"
-            f"Ветка: {'<#%s>' % n['thread'] if n['thread'] else '❌ не выбрана'}\n"
+    lines = []
+    for g in other_guilds():
+        e = newbies.entry(g.id)
+        if e["thread"]:
+            roles = " ".join("<@&%s>" % r for r in e["roles"])
+            lines.append(f"• ✅ {g.name}: <#{e['thread']}>" + (f", роли: {roles}" if roles else ""))
+        else:
+            lines.append(f"• ➖ {g.name}: не настроен")
+    return ("**Новички** — у каждого сервера своя ветка и свои роли для отметки\n"
             f"Показывать зашедших за: {n['days']} дн.\n"
-            f"Отмечать роли: {' '.join('<@&%s>' % r for r in n['roles']) or '—'}\n"
             f"Отправка: {DAYS[n['weekday']]} в {n['time']} ({bot.cfg['tz']}), "
             f"{'🟢 включена' if n['auto'] else '🔴 выключена'}\n\n"
-            "Под списком в ветке есть меню: отметьте, кого кикнуть (причина «"
-            f"{newbies.REASON}»), подтвердите, и бот пришлёт в ветку отчёт: сколько кикнуто, ID и тег каждого.")
+            + "\n".join(lines)[:1400] + "\n\n"
+            "Сервер, ветка и роли задаются кнопкой «Серверы». Под списком в ветке есть меню: отметьте, кого кикнуть "
+            f"(причина «{newbies.REASON}»), подтвердите, и бот пришлёт в ветку отчёт.")
+
+
+def nb_server_text(g):
+    e = newbies.entry(g.id)
+    roles = " ".join("<@&%s>" % r for r in e["roles"]) or "—"
+    return (f"**Новички: {g.name}**\n"
+            f"Ветка: {'<#%s>' % e['thread'] if e['thread'] else '❌ не выбрана'}\n"
+            f"Отмечать роли: {roles}")
 
 
 async def newbies_start(i):
@@ -1547,6 +1560,14 @@ async def show_newbies(i):
 
 async def redraw_newbies(i):
     await i.edit_original_response(content=newbies_text(), view=NewbiesMenu())
+
+
+async def show_nb_server(i, g):
+    await i.response.edit_message(content=nb_server_text(g), view=NewbieServerMenu(g))
+
+
+async def redraw_nb_server(i, g):
+    await i.edit_original_response(content=nb_server_text(g), view=NewbieServerMenu(g))
 
 
 class NewbiesModal(BaseModal, title="Время и период"):
@@ -1588,59 +1609,22 @@ class NewbiesMenu(BaseView):
         await bot.save()
         await redraw_newbies(i)
 
-    @ui.button(label="Сервер", emoji="🖥️", row=1)
-    async def b_guild(self, i, button):
+    @ui.button(label="Серверы", emoji="🖥️", row=1)
+    async def b_servers(self, i, button):
         async def picked(i, value):
-            if not find_guild(value):
+            g = find_guild(value)
+            if not g:
                 return await i.response.edit_message(content="Бота нет на этом сервере.", view=NewbiesMenu())
-            await i.response.defer()
-            newbies.cfg()["guild"] = int(value)
-            await bot.save()
-            await redraw_newbies(i)
+            await show_nb_server(i, g)
 
-        picker = Picker(guild_items(), picked, "**Новички** — выберите сервер, где проверять новичков:",
+        items = [(f"{'✅' if newbies.entry(g.id)['thread'] else '➖'} {g.name}", g.id) for g in other_guilds()]
+        picker = Picker(items, picked, "**Новички** — выберите сервер, чтобы настроить его ветку и роли:",
                         back=show_newbies)
-        await i.response.edit_message(content=picker.text(), view=picker)
-
-    @ui.button(label="Ветка", emoji="🧵", row=1)
-    async def b_thread(self, i, button):
-        async def picked(i, value):
-            try:
-                thread = await bot.fetch_channel(int(value))
-            except (ValueError, discord.HTTPException):
-                thread = None
-            if not isinstance(thread, discord.Thread) or thread.guild.id != CONTROL_GUILD_ID:
-                return await i.response.edit_message(
-                    content="Ветка не найдена на этом сервере или у бота нет доступа.", view=NewbiesMenu())
-            await i.response.defer()
-            newbies.cfg()["thread"] = thread.id
-            await bot.save()
-            await redraw_newbies(i)
-
-        control = bot.get_guild(CONTROL_GUILD_ID)
-        items = [(f"{t.parent.name if t.parent else '?'} / {t.name}", t.id) for t in control.threads]
-        picker = Picker(items, picked, "**Новички** — ветка 6-го сервера для списков (или введите ID через поиск):",
-                        back=show_newbies, allow_raw=True)
         await i.response.edit_message(content=picker.text(), view=picker)
 
     @ui.button(label="Время и период", emoji="⏰", row=1)
     async def b_time(self, i, button):
         await i.response.send_modal(NewbiesModal())
-
-    @ui.button(label="Роли для отметки", emoji="🏷️", row=2)
-    async def b_roles(self, i, button):
-        control = bot.get_guild(CONTROL_GUILD_ID)
-
-        async def done(i, selected):
-            await i.response.defer()
-            newbies.cfg()["roles"] = [int(x) for x in selected]
-            await bot.save()
-            await redraw_newbies(i)
-
-        picker = MultiPicker([(r.name, r.id) for r in reversed(control.roles[1:])], newbies.cfg()["roles"],
-                             "**Новички** — какие роли отмечать в сообщении со списком (отметьте и нажмите «Готово»):",
-                             done, back=show_newbies)
-        await i.response.edit_message(content=picker.text(), view=picker)
 
     @ui.button(label="Включить отправку", emoji="🟢", row=2)
     async def b_auto(self, i, button):
@@ -1650,12 +1634,76 @@ class NewbiesMenu(BaseView):
         await bot.save()
         await redraw_newbies(i)
 
-    @ui.button(label="Отправить сейчас", emoji="📤", style=discord.ButtonStyle.primary, row=2)
+    @ui.button(label="Отправить везде сейчас", emoji="📤", style=discord.ButtonStyle.primary, row=2)
     async def b_now(self, i, button):
         await i.response.defer()
-        ok, text = await newbies.send()
-        await say(i, f"✅ Новички: отправлено в <#{newbies.cfg()['thread']}> ({text})" if ok
-                  else f"❌ Новички: {text}")
+        if not newbies.configured():
+            return await say(i, "❌ Новички: ни у одного сервера не выбрана ветка")
+        results = await newbies.send_all()
+        await say(i, "**Новички:**\n" + "\n".join(("✅ " if ok else "❌ ") + text for ok, text in results))
+
+
+class NewbieServerMenu(BaseView):
+    def __init__(self, g):
+        super().__init__(timeout=900)
+        self.g = g
+
+    @ui.button(label="Ветка", emoji="🧵", row=0)
+    async def b_thread(self, i, button):
+        g = self.g
+
+        async def picked(i, value):
+            try:
+                thread = await bot.fetch_channel(int(value))
+            except (ValueError, discord.HTTPException):
+                thread = None
+            if not isinstance(thread, discord.Thread) or thread.guild.id != CONTROL_GUILD_ID:
+                return await i.response.edit_message(
+                    content="Ветка не найдена на этом сервере или у бота нет доступа.", view=NewbieServerMenu(g))
+            await i.response.defer()
+            newbies.edit(g.id)["thread"] = thread.id
+            await bot.save()
+            await redraw_nb_server(i, g)
+
+        control = bot.get_guild(CONTROL_GUILD_ID)
+        items = [(f"{t.parent.name if t.parent else '?'} / {t.name}", t.id) for t in control.threads]
+        picker = Picker(items, picked, f"**Новички: {g.name}** — ветка 6-го сервера для списка "
+                                       "(или введите ID через поиск):",
+                        back=lambda i: show_nb_server(i, g), allow_raw=True)
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Роли для отметки", emoji="🏷️", row=0)
+    async def b_roles(self, i, button):
+        g = self.g
+        control = bot.get_guild(CONTROL_GUILD_ID)
+
+        async def done(i, selected):
+            await i.response.defer()
+            newbies.edit(g.id)["roles"] = [int(x) for x in selected]
+            await bot.save()
+            await redraw_nb_server(i, g)
+
+        picker = MultiPicker([(r.name, r.id) for r in reversed(control.roles[1:])], newbies.entry(g.id)["roles"],
+                             f"**Новички: {g.name}** — какие роли отмечать в сообщении со списком "
+                             "(отметьте и нажмите «Готово»):", done, back=lambda i: show_nb_server(i, g))
+        await i.response.edit_message(content=picker.text(), view=picker)
+
+    @ui.button(label="Отправить сейчас", emoji="📤", style=discord.ButtonStyle.primary, row=1)
+    async def b_now(self, i, button):
+        await i.response.defer()
+        ok, text = await newbies.send(self.g.id)
+        await say(i, f"✅ Новички: {text}" if ok else f"❌ Новички: {text}")
+
+    @ui.button(label="Убрать сервер", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
+    async def b_remove(self, i, button):
+        await i.response.defer()
+        newbies.cfg()["servers"].pop(str(self.g.id), None)
+        await bot.save()
+        await i.edit_original_response(content=newbies_text(), view=NewbiesMenu())
+
+    @ui.button(label="Назад", emoji="⬅️", row=1)
+    async def b_back(self, i, button):
+        await show_newbies(i)
 
 
 async def ensure_panel(fresh=False):

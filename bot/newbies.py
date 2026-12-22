@@ -1,4 +1,4 @@
-"""Новички: список людей, зашедших на выбранный сервер за последние N дней (по умолчанию 7).
+"""Новички: список людей, зашедших на сервер (у каждого сервера своя ветка и свои роли для отметки) за последние N дней (по умолчанию 7).
 
 Бот присылает его в ветку сервера управления по расписанию или кнопкой: ник на сервере, сколько
 человек на сервере, его роли. Под каждым списком есть меню: любой, кто видит ветку, отмечает тех, кого нужно
@@ -24,7 +24,8 @@ PER_MESSAGE = 25  # столько пунктов помещается в одн
 
 
 def default():
-    return {"guild": 0, "thread": 0, "days": 7, "weekday": 0, "time": "12:00", "auto": False, "last": "", "roles": [], "messages": []}
+    # servers: id сервера -> {thread: ветка, roles: кого отмечать, messages: сообщения последнего списка}
+    return {"servers": {}, "days": 7, "weekday": 0, "time": "12:00", "auto": False, "last": ""}
 
 
 def setup(client, guild_id, channel_id):
@@ -34,9 +35,31 @@ def setup(client, guild_id, channel_id):
 
 def cfg():
     n = bot.cfg.setdefault("newbies", default())
+    if "servers" not in n:  # прежний формат: один сервер
+        n["servers"] = {}
+        if n.get("guild"):
+            n["servers"][str(n["guild"])] = {"thread": n.get("thread", 0), "roles": n.get("roles", []),
+                                             "messages": n.get("messages", [])}
+        for key in ("guild", "thread", "roles", "messages"):
+            n.pop(key, None)
     for key, value in default().items():
         n.setdefault(key, value)
     return n
+
+
+def entry(gid):
+    """Настройки сервера для чтения (если сервера нет в настройках, возвращается пустая запись)."""
+    return cfg()["servers"].get(str(gid)) or {"thread": 0, "roles": [], "messages": []}
+
+
+def edit(gid):
+    """Настройки сервера для записи: запись создаётся, если её ещё нет."""
+    return cfg()["servers"].setdefault(str(gid), {"thread": 0, "roles": [], "messages": []})
+
+
+def configured():
+    """ID серверов, для которых выбрана ветка."""
+    return [int(g) for g, e in cfg()["servers"].items() if e.get("thread")]
 
 
 # ---------- оформление ----------
@@ -107,26 +130,26 @@ async def newcomers(guild, days):
 
 
 # ---------- отправка списка ----------
-async def send():
-    """Отправляет список новичков в ветку. Возвращает (получилось, текст)."""
-    n = cfg()
-    guild = bot.get_guild(n["guild"]) if n["guild"] and n["guild"] != CONTROL_GUILD_ID else None
+async def send(gid):
+    """Отправляет список новичков одного сервера в его ветку. Возвращает (получилось, текст)."""
+    n, e = cfg(), entry(gid)
+    guild = bot.get_guild(int(gid)) if int(gid) != CONTROL_GUILD_ID else None
     if not guild:
-        return False, "сервер не выбран или бота нет на этом сервере"
-    if not n["thread"]:
-        return False, "ветка не выбрана"
+        return False, f"`{gid}`: бота нет на этом сервере"
+    if not e["thread"]:
+        return False, f"{guild.name}: ветка не выбрана"
     try:
-        thread = await bot.fetch_channel(n["thread"])
+        thread = await bot.fetch_channel(e["thread"])
     except discord.HTTPException:
         thread = None
     if not isinstance(thread, discord.Thread):
-        return False, "ветка не найдена или у бота нет доступа"
+        return False, f"{guild.name}: ветка не найдена или у бота нет доступа"
     try:
         members = await newcomers(guild, n["days"])
     except RuntimeError as ex:
-        return False, str(ex)
+        return False, f"{guild.name}: {ex}"
     control = bot.get_guild(CONTROL_GUILD_ID)
-    roles = [r for r in (control.get_role(x) for x in n["roles"]) if r] if control else []
+    roles = [r for r in (control.get_role(x) for x in e["roles"]) if r] if control else []
     ping = " ".join(r.mention for r in roles)
     allow = discord.AllowedMentions(roles=True, users=False, everyone=False)
     warn = ""
@@ -153,18 +176,26 @@ async def send():
             msg = await thread.send(ping if k == 1 and ping else None, embed=embed,
                                     view=NewbieView([option(m, now) for m, _ in part]), allowed_mentions=allow)
             posted.append(msg.id)
-            n["messages"] = posted  # нужны, чтобы удалить весь список целиком после кика
+            edit(gid)["messages"] = posted  # нужны, чтобы удалить весь список целиком после кика
             await asyncio.sleep(0.5)
         await bot.save()
     except discord.HTTPException as ex:
-        return False, f"не удалось отправить в ветку: {ex.text}"
+        return False, f"{guild.name}: не удалось отправить в ветку: {ex.text}"
     return True, f"{guild.name}: {len(members)} чел.{warn}"
+
+
+async def send_all():
+    """Отправляет списки по всем настроенным серверам. Возвращает [(получилось, текст)]."""
+    out = []
+    for gid in configured():
+        out.append(await send(gid))
+    return out
 
 
 async def tick():
     """Раз в 30 секунд из бота: отправляет список в назначенный день и время."""
     n = cfg()
-    if not (n["auto"] and n["guild"] and n["thread"]):
+    if not (n["auto"] and configured()):
         return
     now = datetime.now(ZoneInfo(bot.cfg["tz"]))
     h, m = map(int, n["time"].split(":"))
@@ -175,10 +206,10 @@ async def tick():
         return
     n["last"] = today  # отметка до отправки защищает от дублей
     await bot.save()
-    ok, text = await send()
-    if not ok:
+    failed = [text for ok, text in await send_all() if not ok]
+    if failed:
         control = await bot.fetch_channel(CONTROL_CHANNEL_ID)
-        await control.send(f"❌ Новички: {text}"[:2000])
+        await control.send("❌ Новички:\n" + "\n".join(failed)[:1900])
 
 
 # ---------- выбор и кик ----------
@@ -251,7 +282,7 @@ class ConfirmKick(ui.View):
         done, failed, gone = await kick_many(self.guild, self.uids)
         await say_long(self.message.channel, report_lines(self.guild, i.user, done, failed, gone))
         # список с меню больше не нужен: итог остаётся в отчёте. Удаляем все части этого списка
-        sent = cfg()["messages"]
+        sent = entry(self.guild.id)["messages"]
         ids = set(sent) if self.message.id in sent else set()
         for mid in ids | {self.message.id}:
             try:
@@ -261,7 +292,7 @@ class ConfirmKick(ui.View):
             except discord.HTTPException as ex:
                 print("newbies: не удалил список:", repr(ex))
         if ids:
-            cfg()["messages"] = []
+            edit(self.guild.id)["messages"] = []
             await bot.save()
         await i.edit_original_response(content=f"Готово: кикнуто {len(done)}, не удалось {len(failed)}. "
                                                "Отчёт в ветке.")
