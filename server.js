@@ -17,7 +17,6 @@ const config = require('./src/config');
 const { initDB } = require('./src/db');
 const app = require('./src/app');
 const { startBot } = require('./src/botRunner');
-const { isPingQuietHours, PING_QUIET_FROM_HOUR, PING_QUIET_TO_HOUR } = require('./src/utils/quietHours');
 
 // ПОСЛЕДНЯЯ ЛИНИЯ ЗАЩИТЫ (не основной фикс — основные см. в src/db.js
 // pool.on('error') и src/app.js require('express-async-errors')).
@@ -48,18 +47,15 @@ initDB()
 // сбой запроса (например, кратковременная сетевая ошибка) не должен
 // останавливать таймер и тем более ронять процесс.
 //
-// Пауза (src/utils/quietHours.js): с 04:00 до 06:00 по Москве пинг НЕ
-// отправляется, всё остальное время сайт пингует себя и не засыпает.
-
+// Пинг идёт круглосуточно, чтобы бот всегда отвечал.
 function startSelfPing() {
   if (!config.SELF_PING_ENABLED) return;
   const INTERVAL_MS = 14 * 60 * 1000;
   const ping = () => {
-    if (isPingQuietHours()) return; // пауза 04:00–06:00 МСК — пропускаем тик
     fetch(config.SELF_PING_URL)
       .then(r => console.log(`[self-ping] ${new Date().toISOString()} ${config.SELF_PING_URL} → ${r.status}`))
       .catch(e => console.warn(`[self-ping] ${new Date().toISOString()} ошибка: ${e.message}`));
   };
   setInterval(ping, INTERVAL_MS);
-  console.log(`Self-ping включён: каждые 14 минут → ${config.SELF_PING_URL} (пауза ${String(PING_QUIET_FROM_HOUR).padStart(2,'0')}:00–${String(PING_QUIET_TO_HOUR).padStart(2,'0')}:00 МСК)`);
+  console.log(`Self-ping включён: каждые 14 минут → ${config.SELF_PING_URL}`);
 }
