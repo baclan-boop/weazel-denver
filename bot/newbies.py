@@ -281,21 +281,57 @@ class ConfirmKick(ui.View):
         await i.response.edit_message(content="⏳ Кикаю…", view=None)
         done, failed, gone = await kick_many(self.guild, self.uids)
         await say_long(self.message.channel, report_lines(self.guild, i.user, done, failed, gone))
-        # список с меню больше не нужен: итог остаётся в отчёте. Удаляем все части этого списка
-        sent = entry(self.guild.id)["messages"]
-        ids = set(sent) if self.message.id in sent else set()
-        for mid in ids | {self.message.id}:
-            try:
-                await self.message.channel.get_partial_message(mid).delete()
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as ex:
-                print("newbies: не удалил список:", repr(ex))
-        if ids:
-            edit(self.guild.id)["messages"] = []
-            await bot.save()
+        # список с меню больше не нужен: итог остаётся в отчёте
+        await delete_list(self.guild.id, self.message)
         await i.edit_original_response(content=f"Готово: кикнуто {len(done)}, не удалось {len(failed)}. "
                                                "Отчёт в ветке.")
+
+    @ui.button(label="Отмена")
+    async def cancel(self, i, button):
+        await i.response.edit_message(content="Отменено.", view=None)
+
+    async def on_error(self, i, error, item):
+        print("newbies error:", repr(error))
+        try:
+            await i.followup.send(f"❌ Ошибка: {error}"[:2000], ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
+async def delete_list(gid, message):
+    """Удаляет все части списка, к которому относится сообщение."""
+    sent = entry(gid)["messages"]
+    ids = set(sent) if message.id in sent else set()
+    for mid in ids | {message.id}:
+        try:
+            await message.channel.get_partial_message(mid).delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException as ex:
+            print("newbies: не удалил список:", repr(ex))
+    if ids:
+        edit(gid)["messages"] = []
+        await bot.save()
+
+
+class ConfirmNobody(ui.View):
+    def __init__(self, guild, message):
+        super().__init__(timeout=300)
+        self.guild, self.message = guild, message
+
+    @ui.button(label="Да, нарушений нет", emoji="✅", style=discord.ButtonStyle.success)
+    async def go(self, i, button):
+        await i.response.edit_message(content="⏳ Отправляю отчёт…", view=None)
+        try:  # пока подтверждали, список мог обработать кто-то другой
+            await self.message.channel.fetch_message(self.message.id)
+        except discord.NotFound:
+            return await i.edit_original_response(content="Этот список уже обработан.")
+        await say_long(self.message.channel, [
+            f"👢 **Кик новичков — {self.guild.name}**",
+            f"Проверил: {esc(i.user.display_name)} (`{i.user.id}`)",
+            "✅ **Нарушений нет**"])
+        await delete_list(self.guild.id, self.message)
+        await i.edit_original_response(content="Готово. Отчёт в ветке.")
 
     @ui.button(label="Отмена")
     async def cancel(self, i, button):
@@ -317,6 +353,20 @@ class NewbieView(ui.View):
                            min_values=1, max_values=len(options), options=options)
         select.callback = self.picked
         self.add_item(select)
+        nobody = ui.Button(custom_id="nb:none", label="Никого не кикать", emoji="✅",
+                           style=discord.ButtonStyle.success)
+        nobody.callback = self.nobody
+        self.add_item(nobody)
+
+    async def nobody(self, i):
+        # сервер берём из пунктов меню того же сообщения
+        gid = int(i.message.components[0].children[0].options[0].value.split(":")[0])
+        guild = bot.get_guild(gid) if gid != CONTROL_GUILD_ID else None
+        if not guild:
+            return await i.response.send_message("Бота нет на этом сервере.", ephemeral=True)
+        await i.response.send_message(
+            f"**{esc(guild.name)}**: нарушений нет, никого не кикать? Весь список (все части) будет удалён.",
+            view=ConfirmNobody(guild, i.message), ephemeral=True)
 
     async def interaction_check(self, i):
         if can_kick(i):
