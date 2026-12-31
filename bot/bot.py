@@ -9,6 +9,7 @@ from discord.ext import tasks
 
 import panel
 import newbies
+import noroles
 import roster
 import sheetsync
 
@@ -92,6 +93,7 @@ class Bot(discord.Client):
         self.roster_loop.start()
         self.sync_loop.start()
         self.newbies_loop.start()
+        self.noroles_loop.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -275,6 +277,17 @@ class Bot(discord.Client):
         except Exception as ex:
             print("newbies error:", repr(ex))
 
+    @tasks.loop(minutes=5)
+    async def noroles_loop(self):
+        try:
+            await noroles.tick()
+        except Exception as ex:
+            print("noroles error:", repr(ex))
+
+    @noroles_loop.before_loop
+    async def before_noroles(self):
+        await self.wait_until_ready()
+
     @newbies_loop.before_loop
     async def before_newbies(self):
         await self.wait_until_ready()
@@ -330,5 +343,6 @@ async def panel_cmd(i: discord.Interaction):
     await i.followup.send("Панель отправлена.", ephemeral=True)
 
 
+noroles.setup(bot, CONTROL_CHANNEL_ID)
 panel.setup(bot, CONTROL_GUILD_ID, CONTROL_CHANNEL_ID, allowed)
 bot.run(TOKEN)

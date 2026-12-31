@@ -6,7 +6,7 @@
 те роли, которые есть в правилах, и трогает только людей из таблицы и тех, кому выдавал роли сам.
 
 Кик: если человек, у которого в таблице были фракция или должность, пропал из неё или обе
-ячейки очистили, бот кикает его со всех серверов. Защита от случайных правок: автосинхронизация
+ячейки очистили, бот кикает его с сервера KICK_GUILD_ID (по умолчанию сервер управления), а на остальных снимает роли. Защита от случайных правок: автосинхронизация
 кикает только со второй проверки подряд, а если пропало больше MAX_KICKS человек, ждёт
 подтверждения кнопкой в панели.
 """
@@ -234,7 +234,7 @@ async def compute(full=False):
 
 
 def describe(plan):
-    lines = [f"• 👢 {plan['names'][uid]}: **кик со всех серверов**" for uid in plan["leaving"]]
+    lines = [f"• 👢 {plan['names'][uid]}: **кик с основного сервера, на остальных снятие ролей**" for uid in plan["leaving"]]
     for a in plan["actions"]:
         guild = bot.get_guild(a["gid"])
         who = plan["names"].get(a["uid"], f"<@{a['uid']}>")
@@ -250,28 +250,43 @@ def describe(plan):
     return lines + plan["problems"]
 
 
+def kick_guild():
+    """Сервер, с которого убранных из таблицы кикают. На остальных только снимают роли."""
+    return int(os.getenv("KICK_GUILD_ID") or CONTROL_GUILD_ID)
+
+
 async def kick(uid, who):
-    """Кикает со всех серверов бота. Если где-то не вышло, человек остаётся в учёте для повтора."""
+    """Убранный из таблицы: кик с одного сервера, на остальных снимаются роли из правил.
+    Если где-то не вышло, человек остаётся в учёте для повтора."""
     s = bot.cfg["sync"]
     done, failed = [], []
     for guild in bot.guilds:
+        expel = guild.id == kick_guild()
         try:
             member = await guild.fetch_member(uid)
             if member.bot or uid == guild.owner_id:
-                done.append(f"⚠️ {who} — {guild.name}: владельца сервера или бота кикнуть нельзя")
+                done.append(f"⚠️ {who} — {guild.name}: владельца сервера или бота трогать нельзя")
                 continue
-            await member.kick(reason="Убран из таблицы кураторов")
+            if expel:
+                await member.kick(reason="Убран из таблицы кураторов")
+                done.append(f"👢 {who} — {guild.name}: кикнут")
+            else:
+                ids = {r for per in s["rules"].values() for r in per.get(str(guild.id), [])}
+                ids |= set(s["granted"].get(str(uid), {}).get(str(guild.id), []))
+                roles = [r for r in member.roles if r.id in ids and not r.managed]
+                if roles:
+                    await member.remove_roles(*roles, reason="Убран из таблицы кураторов")
+                    done.append(f"✅ {who} — {guild.name}: сняты роли {', '.join(r.name for r in roles)}")
         except discord.NotFound:
             record(uid, guild.id, [])
             continue
         except discord.Forbidden:
-            failed.append(f"❌ {who} — {guild.name}: не могу кикнуть (нужно право «Выгонять участников», "
-                          f"роль бота должна быть выше роли человека)")
+            failed.append(f"❌ {who} — {guild.name}: нет прав (кик или управление ролями, "
+                          f"роль бота должна быть выше)")
         except discord.HTTPException as ex:
             failed.append(f"❌ {who} — {guild.name}: {ex.text}")
         else:
             record(uid, guild.id, [])
-            done.append(f"👢 {who} — {guild.name}: кикнут")
         await asyncio.sleep(0.4)
     if not failed:
         s["members"].pop(str(uid), None)

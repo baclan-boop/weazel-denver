@@ -18,7 +18,7 @@ from discord import ui
 bot = None
 CONTROL_GUILD_ID = CONTROL_CHANNEL_ID = 0
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
-REASON = "Ник не форме / без ролей"
+REASON = "Ник не по форме"
 NO_PING = discord.AllowedMentions.none()
 PER_MESSAGE = 25  # столько пунктов помещается в одно меню Discord
 
