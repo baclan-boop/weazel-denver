@@ -70,6 +70,7 @@ class Bot(discord.Client):
         super().__init__(intents=intents, member_cache_flags=discord.MemberCacheFlags.none())
         self.tree = Tree(self)
         self.cfg = json.loads(json.dumps(DEFAULTS))
+        self.config_message = None
         self.lock = asyncio.Lock()
 
     async def setup_hook(self):
@@ -97,25 +98,33 @@ class Bot(discord.Client):
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
+        """Канал хранения и сообщение с config.json (или None)."""
         channel = await self.fetch_channel(STORAGE_CHANNEL_ID)
-        found = [m async for m in channel.history(limit=50)
-                 if m.author.id == self.user.id and m.attachments
-                 and m.attachments[0].filename == "config.json"]
-        return channel, found
+        # без лимита: сообщение не переезжает вниз, и над ним могут копиться другие
+        async for m in channel.history(limit=None):
+            if (m.author.id == self.user.id and m.attachments
+                    and m.attachments[0].filename == "config.json"):
+                return channel, m
+        return channel, None
 
     async def load(self):
         # любая ошибка здесь остановит запуск, чтобы не затереть настройки пустыми
-        _, found = await self.stored()
-        if found:
-            self.cfg.update(json.loads(await found[0].attachments[0].read()))
+        _, self.config_message = await self.stored()
+        if self.config_message:
+            self.cfg.update(json.loads(await self.config_message.attachments[0].read()))
 
     async def save(self):
         async with self.lock:
-            channel, old = await self.stored()
             data = json.dumps(self.cfg, ensure_ascii=False, indent=2).encode()
-            await channel.send(file=discord.File(io.BytesIO(data), "config.json"))
-            for m in old:
-                await m.delete()
+            file = lambda: discord.File(io.BytesIO(data), "config.json")
+            if self.config_message:
+                try:
+                    self.config_message = await self.config_message.edit(attachments=[file()])
+                    return
+                except discord.NotFound:
+                    pass  # сообщение удалили руками
+            channel = await self.fetch_channel(STORAGE_CHANNEL_ID)
+            self.config_message = await channel.send(file=file())
 
     # ---------- отправка ----------
     def entry(self, gid):
