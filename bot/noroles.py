@@ -1,7 +1,7 @@
 """Кик людей без ролей: на всех серверах бота, если человек без ролей дольше 3 часов.
 
 Discord не сообщает, когда сняли роли, поэтому эти 3 часа считаются с момента, когда бот впервые увидел
-человека без ролей. О каждом новом бот заранее пишет в канал управления. Выключить: NOROLE_KICK=0.
+человека без ролей. О каждом новом бот заранее пишет в ветку NOROLE_LOG_ID (или в канал управления). Выключить: NOROLE_KICK=0.
 Нужны Server Members Intent и право «Выгонять участников».
 """
 import asyncio
@@ -22,7 +22,15 @@ def setup(client, channel_id):
 
 
 async def report(lines):
-    channel = await bot.fetch_channel(CONTROL_CHANNEL_ID)
+    try:  # своя ветка для логов; если не задана или недоступна, канал управления
+        await send(int(os.getenv("NOROLE_LOG_ID") or CONTROL_CHANNEL_ID), lines)
+    except (ValueError, discord.HTTPException) as ex:
+        print("noroles: ветка логов недоступна:", repr(ex))
+        await send(CONTROL_CHANNEL_ID, lines)
+
+
+async def send(channel_id, lines):
+    channel = await bot.fetch_channel(channel_id)
     text = ""
     for line in lines:
         if text and len(text) + len(line) > 1900:
