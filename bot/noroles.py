@@ -1,6 +1,6 @@
-"""Кик людей без ролей: на всех серверах бота, если человек без ролей дольше часа.
+"""Кик людей без ролей: на всех серверах бота, если человек без ролей дольше 3 часов.
 
-Discord не сообщает, когда сняли роли, поэтому час считается с момента, когда бот впервые увидел
+Discord не сообщает, когда сняли роли, поэтому эти 3 часа считаются с момента, когда бот впервые увидел
 человека без ролей. О каждом новом бот заранее пишет в канал управления. Выключить: NOROLE_KICK=0.
 Нужны Server Members Intent и право «Выгонять участников».
 """
@@ -13,7 +13,7 @@ bot = None
 CONTROL_CHANNEL_ID = 0
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 REASON = "Нет ролей"
-LIMIT = 3600
+LIMIT = 3 * 3600
 
 
 def setup(client, channel_id):
@@ -54,7 +54,7 @@ async def tick():
             key, who = str(m.id), f"<@{m.id}> (`{m.name}`) — {guild.name}"
             if key not in old:
                 cur[key] = now
-                lines.append(f"⏳ {who}: нет ролей, кик через час")
+                lines.append(f"⏳ {who}: нет ролей, кик через 3 часа")
                 continue
             cur[key] = old[key]
             if now - old[key] < LIMIT:
@@ -69,7 +69,7 @@ async def tick():
             except discord.NotFound:
                 cur.pop(key)
             except discord.HTTPException as ex:
-                # не повторяем отчёт каждые 5 минут: следующая попытка через час
+                # не повторяем отчёт каждые 5 минут: следующая попытка через 3 часа
                 cur[key] = now
                 lines.append(f"❌ {who}: не удалось кикнуть ({ex.text})")
             else:
